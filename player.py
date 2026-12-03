@@ -127,7 +127,11 @@ export default function ({ data, key, parentElement, setStateValue }) {
   let span = [Math.min(+d.span?.[0] || 0, LAST), Math.min(+d.span?.[1] || LAST, LAST)];
   let cursor = Math.min(Math.max(+d.cursor || 0, 0), LAST);
 
-  if (v.dataset.src !== d.src) { v.dataset.src = d.src; v.src = d.src; S.t = null; }
+  // Streamlit Community Cloud 는 앱을 /~/+/ 아래에서 서비스한다.
+  // '/media/...' 를 그대로 쓰면 404 가 나므로 문서 기준 경로로 바꿔 준다.
+  const raw = String(d.src || '');
+  const src = raw.startsWith('/') ? new URL(raw.slice(1), document.baseURI).href : raw;
+  if (v.dataset.src !== src) { v.dataset.src = src; v.src = src; S.t = null; }
   if (d.vw && d.vh && d.disp) {
     const w = Math.round(d.disp * (+d.vw) / (+d.vh));
     v.style.height = d.disp + 'px'; v.style.width = Math.min(w, 100000) + 'px';

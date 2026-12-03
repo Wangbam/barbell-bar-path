@@ -1,0 +1,16 @@
+# 바벨 궤적 분석 — Streamlit Community Cloud / 로컬 공용
+# 설치:  pip install -r requirements.txt
+
+streamlit>=1.35
+opencv-contrib-python-headless>=4.9,<5   # CSRT/KCF 트래커 포함. headless = 서버·로컬 모두 동작
+numpy>=1.24
+pandas>=2.0
+scipy>=1.10
+plotly>=5.20
+pillow>=10.0
+imageio>=2.31
+imageio-ffmpeg>=0.4.9                    # 주석 영상을 H.264로 저장
+
+# ── 선택 사항 ──────────────────────────────────────────────
+# YOLO 보조 검출을 쓰려면 주석을 해제하세요 (클라우드 무료 플랜에서는 메모리 초과 위험)
+# ultralytics>=8.3.0

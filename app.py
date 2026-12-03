@@ -1,0 +1,512 @@
+"""
+바벨 궤적 분석 실습 프로그램 — Streamlit 앱 (플레이트 또는 폼롤러)
+
+실행:  streamlit run app.py
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+from PIL import Image
+
+import analysis as A
+import tracking as T
+import viz as V
+
+st.set_page_config(page_title="바벨 궤적 분석 실습", page_icon="🏋️", layout="wide")
+
+import plotly.graph_objects as go
+import streamlit.components.v1 as components
+
+
+# ----------------------------------------------------------------------------
+# 유틸
+# ----------------------------------------------------------------------------
+
+# Streamlit 버전 호환 (1.49+ 는 width="stretch", 그 이전은 use_container_width=True)
+def _wide() -> dict:
+    try:
+        from packaging.version import parse as _v
+        return {"width": "stretch"} if _v(st.__version__) >= _v("1.49") else {"use_container_width": True}
+    except Exception:
+        return {"use_container_width": True}
+
+
+WIDE = _wide()
+
+
+def embed_html(html: str, height: int = 660):
+    """Streamlit 버전에 따라 iframe 임베드 API가 다르다."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        components.html(html, height=height, scrolling=False)
+
+def theme_name() -> str:
+    try:
+        t = st.context.theme.type  # Streamlit 1.44+
+        return "dark" if t == "dark" else "light"
+    except Exception:
+        return "light"
+
+
+def save_upload(uploaded) -> str:
+    d = tempfile.mkdtemp(prefix="barpath_")
+    path = os.path.join(d, uploaded.name)
+    with open(path, "wb") as f:
+        f.write(uploaded.getbuffer())
+    return path
+
+
+def bgr2pil(frame) -> Image.Image:
+    return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def cached_frame(path: str, index: int):
+    return T.read_frame(path, int(index))
+
+
+def fit_circle(frame, bbox, pad: int = 12):
+    """지정 박스 주변에서 플레이트 단면(원)을 찾아 박스를 정밀 보정한다."""
+    x, y, w, h = [int(v) for v in bbox]
+    H, W = frame.shape[:2]
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
+    roi = frame[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+    gray = cv2.medianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), 5)
+    rmax = int(max(w, h) * 0.8)
+    rmin = max(4, int(min(w, h) * 0.25))
+    circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, dp=1.2,
+                               minDist=max(10, rmin), param1=120, param2=30,
+                               minRadius=rmin, maxRadius=rmax)
+    if circles is None:
+        return None
+    cx0, cy0 = w / 2 + pad, h / 2 + pad
+    best = min(circles[0], key=lambda c: (c[0] - cx0) ** 2 + (c[1] - cy0) ** 2)
+    cx, cy, r = float(best[0]) + x0, float(best[1]) + y0, float(best[2])
+    return (int(cx - r), int(cy - r), int(2 * r), int(2 * r))
+
+
+def reset_results():
+    for k in ("rows", "df", "phases", "path_info", "summary"):
+        st.session_state.pop(k, None)
+
+
+# ----------------------------------------------------------------------------
+# 사이드바 — 입력
+# ----------------------------------------------------------------------------
+st.sidebar.title("🏋️ 바벨 궤적 분석")
+st.sidebar.caption("시상면 영상 기반 바벨 궤적 분석 · 플레이트 또는 폼롤러")
+
+uploaded = st.sidebar.file_uploader("① 분석할 영상 (mp4)", type=["mp4", "mov", "avi", "m4v"])
+
+if uploaded is None:
+    st.title("바벨 궤적 분석 실습")
+    st.markdown(
+        """
+좌측에서 **mp4 영상을 업로드**하면 분석이 시작됩니다.
+
+**촬영 가이드 (수업 전 준비)**
+
+| 항목 | 권장 |
+|---|---|
+| 카메라 위치 | 수행자의 **정측면(시상면)**, 삼각대 고정, 렌즈 높이 = 무릎~허리 |
+| 거리 | 전신과 플레이트의 최고점까지 화면에 들어오도록 3~4 m |
+| 프레임레이트 | 60 fps 권장 (30 fps도 가능) |
+| 배경 | 플레이트와 색이 뚜렷이 구분되는 단순한 배경 |
+| 표식 | 플레이트 **중앙**에 형광 스티커/테이프를 붙이면 자동 검출 성공률이 크게 올라갑니다 |
+| 실측 | 플레이트 **지름(cm)**을 미리 재 두세요 — 픽셀→미터 보정에 사용됩니다 (표준 원판 45cm) |
+
+측면에서 보면 플레이트는 원으로 보입니다. 이 원의 중심을 바벨 중심으로 간주하여 궤적을 추적합니다.
+강의실에서 폼롤러로 대체하는 경우에도 동일하게 동작합니다. 지름 값만 실측해서 넣으세요.
+        """
+    )
+    st.stop()
+
+# 영상 로드
+if st.session_state.get("video_name") != uploaded.name:
+    st.session_state["video_path"] = save_upload(uploaded)
+    st.session_state["video_name"] = uploaded.name
+    st.session_state.pop("span_slider", None)
+    st.session_state.pop("annotated", None)
+    reset_results()
+
+video_path = st.session_state["video_path"]
+info = T.probe_video(video_path)
+
+st.sidebar.markdown(f"**영상 정보** · {info.width}×{info.height} · {info.n_frames} 프레임")
+fps = st.sidebar.number_input("② 프레임레이트 (fps)", 1.0, 480.0, float(round(info.fps, 2)), 1.0,
+                              help="영상 메타값이 틀린 경우(슬로모션 등) 직접 입력하세요.")
+
+methods = ["ROI 지정 + 추적 (권장)", "색상 마커 자동 검출"]
+if T.yolo_available():
+    methods.insert(1, "ROI + YOLO 보정")
+method = st.sidebar.selectbox("③ 검출 방식", methods)
+
+trackers = T.available_trackers()
+tracker_name = st.sidebar.selectbox("추적 알고리즘", trackers,
+                                    help="CSRT가 가장 정확합니다(opencv-contrib-python 필요).")
+
+st.sidebar.markdown("**④ 실측 보정**")
+roller_cm = st.sidebar.number_input("플레이트 지름 (cm)", 3.0, 80.0, 45.0, 0.5,
+                                    help="추적 박스의 크기와 비교하여 픽셀→미터로 환산합니다. "
+                                         "표준 원판 45cm · 폼롤러로 대체할 때는 실측값(보통 14~15cm).")
+facing = st.sidebar.radio("수행자가 바라보는 방향", ["왼쪽", "오른쪽"], horizontal=True,
+                          help="화면에서 수행자의 정면이 향하는 쪽. 몸쪽/앞쪽 부호를 정합니다.")
+smooth_win = st.sidebar.slider("스무딩 강도 (프레임)", 5, 31, 9, 2)
+
+# ----------------------------------------------------------------------------
+# 1단계 — 분석 구간
+# ----------------------------------------------------------------------------
+st.title("바벨 궤적 분석")
+
+st.subheader("1단계 · 분석 구간 설정")
+st.caption("영상 앞부분의 준비동작을 잘라내고 **실제 리프트 구간만** 남기세요. "
+           "구간을 좁힐수록 추적도 빨라지고 국면 검출도 정확해집니다.")
+
+last_frame = max(0, info.n_frames - 1)
+if "span_slider" not in st.session_state:
+    st.session_state["span_slider"] = (0, last_frame)
+
+sc1, sc2 = st.columns([3, 1])
+with sc2:
+    if st.button("🔎 움직임 자동 감지", **WIDE):
+        with st.spinner("영상을 훑어 정지 구간을 찾는 중…"):
+            st.session_state["span_slider"] = T.detect_motion_span(video_path)
+        reset_results()
+        st.rerun()
+    st.caption("정지 상태가 끝나는 지점을 찾아 구간을 제안합니다. "
+               "제안값은 슬라이더로 언제든 조정하세요.")
+with sc1:
+    f_start, f_end = st.slider("분석 구간 (프레임)", 0, last_frame, key="span_slider",
+                               help="왼쪽 손잡이 = 분석 시작 프레임, 오른쪽 = 분석 끝 프레임")
+    dur = (f_end - f_start + 1) / fps
+    st.caption(f"선택 구간: **{f_start} ~ {f_end}** 프레임 · "
+               f"{f_start / fps:.2f}s ~ {f_end / fps:.2f}s · 길이 {dur:.2f}초")
+
+first_frame = cached_frame(video_path, f_start)
+end_frame_img = cached_frame(video_path, f_end)
+if first_frame is None:
+    st.error("시작 프레임을 읽을 수 없습니다. 다른 구간을 선택하세요.")
+    st.stop()
+
+pv1, pv2 = st.columns(2)
+with pv1:
+    st.image(bgr2pil(first_frame),
+             caption=f"▶ 분석 시작 — {f_start} 프레임 ({f_start / fps:.2f}s)", **WIDE)
+with pv2:
+    if end_frame_img is not None:
+        st.image(bgr2pil(end_frame_img),
+                 caption=f"■ 분석 끝 — {f_end} 프레임 ({f_end / fps:.2f}s)", **WIDE)
+
+if f_end - f_start < 10:
+    st.warning("구간이 너무 짧습니다. 최소 10프레임 이상 남겨 주세요.")
+
+st.divider()
+
+# ----------------------------------------------------------------------------
+# 2단계 — 검출 대상 지정
+# ----------------------------------------------------------------------------
+
+bbox = None
+color_range = None
+
+if method.startswith("색상"):
+    st.subheader("2단계 · 색상 마커 지정")
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        preset = st.selectbox("마커 색상", list(T.COLOR_PRESETS.keys()))
+        lo, hi = T.COLOR_PRESETS[preset]
+        h_lo, h_hi = st.slider("색조 H", 0, 179, (lo[0], hi[0]))
+        s_lo = st.slider("채도 S 최소", 0, 255, lo[1])
+        v_lo = st.slider("명도 V 최소", 0, 255, lo[2])
+        min_area = st.slider("최소 면적 (px²)", 20, 3000, 120, 10)
+        color_range = ((h_lo, s_lo, v_lo), (h_hi, 255, 255))
+    with c2:
+        box, mask = T.detect_color_mask(first_frame, color_range[0], color_range[1], min_area)
+        prev = first_frame.copy()
+        if box:
+            x, y, w, h = box
+            cv2.rectangle(prev, (x, y), (x + w, y + h), (52, 104, 235), 2)
+            st.success(f"마커 검출됨 — 크기 {w}×{h} px")
+        else:
+            st.warning("첫 프레임에서 마커를 찾지 못했습니다. 색조/채도 범위를 넓혀 보세요.")
+        st.image(bgr2pil(prev), caption="첫 프레임 검출 결과", **WIDE)
+        st.image(mask, caption="색상 마스크", **WIDE)
+    bbox = box
+
+else:
+    st.subheader("2단계 · 분석 시작 프레임에서 플레이트 지정")
+    st.caption("측면 촬영이므로 플레이트는 **원**으로 보입니다. 그 원을 감싸도록 박스를 지정하세요. "
+           "폼롤러로 대체한 경우에는 끝면의 원을 지정하면 됩니다.")
+
+    mode = st.radio("박스 지정 방법", ["이미지에서 드래그 (권장)", "슬라이더로 입력"],
+                    horizontal=True, key="roi_mode")
+
+    if mode.startswith("이미지"):
+        disp_w = 640
+        scale = disp_w / first_frame.shape[1]
+        disp_h = int(first_frame.shape[0] * scale)
+        pil = bgr2pil(cv2.resize(first_frame, (disp_w, disp_h)))
+
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=[0, info.width], y=[0, info.height],
+                                 mode="markers", marker=dict(opacity=0), hoverinfo="skip"))
+        fig.add_layout_image(dict(source=pil, xref="x", yref="y", x=0, y=0,
+                                  sizex=info.width, sizey=info.height,
+                                  sizing="stretch", layer="below"))
+        fig.update_xaxes(range=[0, info.width], visible=False, constrain="domain")
+        fig.update_yaxes(range=[info.height, 0], visible=False,
+                         scaleanchor="x", scaleratio=1)
+        fig.update_layout(dragmode="select", height=disp_h + 40,
+                          margin=dict(l=0, r=0, t=0, b=0),
+                          paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                          showlegend=False,
+                          newselection=dict(line=dict(color="#eb6834", width=2)))
+
+        st.caption("이미지 위에서 **드래그**하여 플레이트를 감싸는 사각형을 그리세요. (툴바의 Box Select 사용)")
+        ev = st.plotly_chart(fig, key="roi_pick", on_select="rerun",
+                             selection_mode="box", **WIDE)
+
+        sel = None
+        try:
+            boxes = ev.selection.get("box") if ev and ev.selection else None
+            if boxes:
+                b = boxes[-1]
+                xs, ys = sorted(b["x"]), sorted(b["y"])
+                sel = (int(xs[0]), int(ys[0]), int(xs[1] - xs[0]), int(ys[1] - ys[0]))
+        except Exception:
+            sel = None
+
+        if sel and sel[2] > 5 and sel[3] > 5:
+            st.session_state["drag_bbox"] = sel
+        bbox = st.session_state.get("drag_bbox")
+
+        if bbox is None:
+            st.info("아직 박스를 그리지 않았습니다. 잘 안 되면 위에서 '슬라이더로 입력'을 선택하세요.")
+    else:
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            bx = st.slider("좌측 x", 0, max(1, info.width - 10), info.width // 3)
+            by = st.slider("상단 y", 0, max(1, info.height - 10), info.height // 3)
+            bw = st.slider("너비", 10, max(20, info.width // 2), 80)
+            bh = st.slider("높이", 10, max(20, info.height // 2), 80)
+            bbox = (bx, by, bw, bh)
+        with c2:
+            prev = first_frame.copy()
+            cv2.rectangle(prev, (bx, by), (bx + bw, by + bh), (52, 104, 235), 2)
+            st.image(bgr2pil(prev), **WIDE)
+
+    # 박스 안에서 원형(플레이트) 자동 보정
+    if bbox is not None:
+        if st.checkbox("박스 안에서 원형 자동 보정 (지름 측정 정확도 ↑)", value=True):
+            fit = fit_circle(first_frame, bbox)
+            if fit is not None:
+                bbox = fit
+        px, py, pw, phh = bbox
+        prev = first_frame.copy()
+        cv2.rectangle(prev, (px, py), (px + pw, py + phh), (52, 104, 235), 2)
+        cv2.circle(prev, (px + pw // 2, py + phh // 2), 3, (52, 104, 235), -1)
+        pc1, pc2 = st.columns([2, 1])
+        with pc1:
+            st.image(bgr2pil(prev[max(0, py - 80):py + phh + 80,
+                                  max(0, px - 80):px + pw + 80]),
+                     caption="지정된 영역 확대", width=360)
+        with pc2:
+            st.metric("박스 크기", f"{pw} × {phh} px")
+            st.caption(f"지름 {roller_cm} cm 기준 → 약 {pw / (roller_cm/100):.0f} px/m")
+
+    # YOLO 후보 제안
+    if "YOLO" in method:
+        with st.expander("YOLO 후보 박스 보기 (클릭하여 자동 제안 받기)"):
+            model_path = st.text_input("모델 경로", "yolo11n.pt",
+                                       help="직접 학습한 플레이트 검출 모델(best.pt)이 있으면 그 경로를 넣으세요.")
+            conf = st.slider("신뢰도 임계값", 0.05, 0.9, 0.25, 0.05)
+            if st.button("첫 프레임 검출 실행"):
+                helper = T.YoloHelper(model_path=model_path, conf=conf)
+                with st.spinner("YOLO 모델 로드 및 검출 중…"):
+                    dets = helper.detect(first_frame)
+                if not dets:
+                    st.warning("검출된 객체가 없습니다. ROI를 직접 지정하세요.")
+                else:
+                    prev = first_frame.copy()
+                    for k, d in enumerate(dets):
+                        x, y, w, h = d["bbox"]
+                        cv2.rectangle(prev, (x, y), (x + w, y + h), (122, 175, 27), 2)
+                        cv2.putText(prev, f"{k}:{d['name']}", (x, max(15, y - 6)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (122, 175, 27), 2)
+                    st.image(bgr2pil(prev), **WIDE)
+                    st.session_state["yolo_dets"] = dets
+            dets = st.session_state.get("yolo_dets")
+            if dets:
+                labels = [f"{k}: {d['name']} ({d['conf']:.2f})" for k, d in enumerate(dets)]
+                pick = st.selectbox("추적에 사용할 박스", labels)
+                if st.button("이 박스를 ROI로 사용"):
+                    st.session_state["forced_bbox"] = dets[int(pick.split(":")[0])]["bbox"]
+        if st.session_state.get("forced_bbox"):
+            bbox = st.session_state["forced_bbox"]
+            st.success(f"YOLO 박스 사용 중: {bbox}")
+
+st.divider()
+
+# ----------------------------------------------------------------------------
+# 실행
+# ----------------------------------------------------------------------------
+st.subheader("3단계 · 추적 및 분석 실행")
+run = st.button("▶ 분석 실행", type="primary", disabled=(bbox is None))
+if bbox is None:
+    st.info("먼저 플레이트 위치를 지정하세요.")
+
+if run:
+    bar = st.progress(0.0, text="준비 중…")
+
+    def prog(p, msg):
+        bar.progress(min(1.0, p), text=msg)
+
+    try:
+        if method.startswith("색상"):
+            rows = T.track_color(video_path, color_range[0], color_range[1],
+                                 f_start, f_end, min_area, prog)
+        else:
+            helper = None
+            if "YOLO" in method:
+                helper = T.YoloHelper(model_path=st.session_state.get("yolo_model", "yolo11n.pt"))
+            rows = T.track_roi(video_path, bbox, f_start, f_end, tracker_name,
+                               yolo_helper=helper, yolo_every=10, progress=prog)
+        if len(rows) < 10:
+            st.error("추적된 프레임이 너무 적습니다. 구간이나 ROI를 다시 확인하세요.")
+            st.stop()
+
+        sizes = np.array([r["w_px"] for r in rows])
+        px_per_m = float(np.median(sizes)) / (roller_cm / 100.0)
+        calib = A.Calibration(px_per_m=px_per_m,
+                              source=f"플레이트 지름 {roller_cm} cm ↔ 중앙값 {np.median(sizes):.1f} px",
+                              facing="left" if facing == "왼쪽" else "right")
+
+        df = A.build_kinematics(rows, fps, calib, info.height, smooth_win)
+        phases = A.detect_phases(df)
+        path_info = A.classify_bar_path(df, phases)
+        summary = A.summarize(df, phases, path_info, fps)
+
+        st.session_state.update(rows=rows, df=df, phases=phases,
+                                path_info=path_info, summary=summary, calib=calib)
+        bar.empty()
+    except Exception as e:  # noqa: BLE001
+        bar.empty()
+        st.exception(e)
+
+# ----------------------------------------------------------------------------
+# 결과
+# ----------------------------------------------------------------------------
+if "df" in st.session_state:
+    df = st.session_state["df"]
+    rows = st.session_state["rows"]
+    phases = st.session_state["phases"]
+    path_info = st.session_state["path_info"]
+    summary = st.session_state["summary"]
+    calib = st.session_state["calib"]
+    th = theme_name()
+
+    st.divider()
+    st.subheader("4단계 · 결과")
+    st.caption(f"보정 근거: {calib.source} → {calib.px_per_m:.1f} px/m")
+
+    m = st.columns(4)
+    m[0].metric("최대 높이", f"{summary['최대 높이(상승량, m)']*100:.1f} cm")
+    m[1].metric("최대 수직속도", f"{summary['최대 수직속도(m/s)']:.2f} m/s")
+    m[2].metric("수평 변위 폭", f"{summary['수평 변위 폭(loop width, m)']*100:.1f} cm")
+    m[3].metric("바패스 유형", summary["바패스 유형"])
+
+    g1, g2 = st.columns([1, 1])
+    with g1:
+        st.plotly_chart(V.fig_bar_path(df, phases, th), **WIDE)
+    with g2:
+        st.plotly_chart(V.fig_velocity(df, phases, th), **WIDE)
+        st.plotly_chart(V.fig_height(df, phases, th), **WIDE)
+
+    st.plotly_chart(V.fig_horizontal(df, phases, th), **WIDE)
+
+    st.markdown("### 자동 해석")
+    for line in A.interpret(summary, path_info, phases, df):
+        st.markdown("- " + line)
+
+    with st.expander("전체 지표 표 (그래프의 표 뷰)"):
+        tbl = pd.DataFrame({"지표": list(summary.keys()),
+                            "값": [str(v) for v in summary.values()]})
+        st.dataframe(tbl, hide_index=True, **WIDE)
+
+    st.markdown("### 영상 위 궤적")
+    oc1, oc2 = st.columns([1, 1])
+    with oc1:
+        idx = st.slider("표시할 프레임", int(df["frame"].iloc[0]), int(df["frame"].iloc[-1]),
+                        int(df["frame"].iloc[phases["max_height"]]))
+        try:
+            st.image(V.overlay_image(video_path, rows, idx), **WIDE)
+        except Exception as e:  # noqa: BLE001
+            st.warning(f"오버레이 생성 실패: {e}")
+    with oc2:
+        st.markdown("**내보내기**")
+        st.download_button("궤적 데이터 CSV 내려받기",
+                           df.to_csv(index=False).encode("utf-8-sig"),
+                           "bar_path.csv", "text/csv")
+        st.download_button("지표 요약 CSV 내려받기",
+                           pd.DataFrame([summary]).to_csv(index=False).encode("utf-8-sig"),
+                           "bar_path_summary.csv", "text/csv")
+        size_opt = st.selectbox("분석 영상 해상도",
+                                ["원본 그대로 (권장)", "가로 960px로 축소", "가로 720px로 축소"],
+                                help="원본 유지가 기본입니다. 영상이 너무 커서 느리면 축소하세요.")
+        max_w = {"원본 그대로 (권장)": None, "가로 960px로 축소": 960,
+                 "가로 720px로 축소": 720}[size_opt]
+        if st.button("🎬 분석 영상 만들기", **WIDE):
+            b2 = st.progress(0.0, text="렌더링 준비…")
+            out = os.path.join(tempfile.mkdtemp(), "annotated.mp4")
+            try:
+                _, playable = V.export_annotated_video(
+                    video_path, rows, df, out, fps,
+                    lambda p, m: b2.progress(min(1.0, p), text=m),
+                    max_width=max_w)
+                vinfo = T.probe_video(out)
+                st.session_state["annotated"] = out
+                st.session_state["annotated_playable"] = playable
+                st.session_state["annotated_size"] = (vinfo.width, vinfo.height)
+            except Exception as e:  # noqa: BLE001
+                st.warning(f"영상 생성 실패: {e}")
+            b2.empty()
+
+    if st.session_state.get("annotated"):
+        st.markdown("### 분석 영상 재생")
+        with open(st.session_state["annotated"], "rb") as f:
+            vdata = f.read()
+        vw, vh = st.session_state.get("annotated_size", (0, 0))
+        mb = len(vdata) / 1_000_000
+
+        zc1, zc2 = st.columns([1, 3])
+        with zc1:
+            zoom = st.selectbox("재생 화면 크기", ["보통", "크게", "아주 크게"], index=1)
+        disp_h = {"보통": 480, "크게": 700, "아주 크게": 900}[zoom]
+
+        if st.session_state.get("annotated_playable", True) and mb <= 60:
+            html, ih = V.player_html(vdata, fps, th, vw, vh, disp_h)
+            embed_html(html, height=ih)
+            st.caption(f"원본 해상도 {vw}×{vh} 그대로 표시합니다. "
+                       "재생/정지, 0.1x~2x 배속, 한 프레임씩 이동, 반복 재생을 지원합니다.")
+        else:
+            if mb > 60:
+                st.info(f"영상이 커서({mb:.0f} MB) 내장 재생기를 건너뜁니다. "
+                        "해상도를 낮춰 다시 만들거나 내려받아 재생하세요.")
+            st.video(vdata)
+        st.download_button("분석 영상 내려받기", vdata, "bar_path_annotated.mp4", "video/mp4")
+
+    with st.expander("추적 품질 점검"):
+        counts = pd.Series([r["method"] for r in rows]).value_counts()
+        st.write("프레임별 검출 방법 분포:", counts.to_dict())
+        if counts.get("hold", 0) > len(rows) * 0.1:
+            st.warning("추적 실패로 위치를 유지한 프레임이 10%를 넘습니다. ROI를 다시 지정하거나 색상 마커 방식을 사용하세요.")

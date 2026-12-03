@@ -1,0 +1,9 @@
+.venv/
+python-portable/
+_setup_tmp/
+__pycache__/
+*.pyc
+_chk_*
+*.csv
+annotated.mp4
+.DS_Store

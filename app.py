@@ -375,8 +375,20 @@ else:
                           showlegend=False,
                           newselection=dict(line=dict(color="#eb6834", width=2)))
 
-        st.caption("이미지 위에서 **드래그하여** 플레이트를 감싸는 사각형을 그리세요. (툴바의 Box Select 사용)")
-        ev = st.plotly_chart(fig, key="roi_pick", on_select="rerun",
+        # 이미 지정된 박스는 '그림'으로만 겹쳐 둔다.
+        # 선택 영역으로 남겨 두면 그 위를 끌 때 새로 그려지지 않고 통째로 끌려간다.
+        _cur = st.session_state.get("drag_bbox")
+        if _cur:
+            cx0, cy0, cw0, ch0 = _cur
+            fig.add_shape(type="rect", x0=cx0, y0=cy0, x1=cx0 + cw0, y1=cy0 + ch0,
+                          line=dict(color="#eb6834", width=2),
+                          fillcolor="rgba(235,104,52,0.10)", layer="above")
+
+        st.caption("이미지 위에서 **드래그하여** 플레이트를 감싸는 사각형을 그리세요. "
+                   "이미 그려진 박스 위에 다시 끌면 **새 박스로 바뀝니다.**")
+
+        nonce = st.session_state.get("roi_nonce", 0)
+        ev = st.plotly_chart(fig, key=f"roi_pick_{nonce}", on_select="rerun",
                              selection_mode="box", **WIDE)
 
         sel = None
@@ -389,12 +401,26 @@ else:
         except Exception:
             sel = None
 
-        if sel and sel[2] > 5 and sel[3] > 5:
+        if sel and sel[2] > 5 and sel[3] > 5 and sel != _cur:
+            # 새 박스를 받으면 차트를 새 key 로 다시 띄워 선택 영역을 비운다.
+            # 그래야 다음 드래그가 '이동'이 아니라 '새로 그리기'가 된다.
             st.session_state["drag_bbox"] = sel
+            st.session_state["roi_nonce"] = nonce + 1
+            st.session_state.pop("plate_sig", None)
+            reset_results()
+            st.rerun()
+
         bbox = st.session_state.get("drag_bbox")
 
         if bbox is None:
             st.info("아직 박스를 그리지 않았습니다. 잘 안 되면 위에서 '슬라이더로 입력'을 선택하세요.")
+        else:
+            if st.button("✎ 박스 지우고 다시 그리기"):
+                st.session_state.pop("drag_bbox", None)
+                st.session_state.pop("plate_sig", None)
+                st.session_state["roi_nonce"] = nonce + 1
+                reset_results()
+                st.rerun()
     else:
         c1, c2 = st.columns([1, 2])
         with c1:
@@ -420,57 +446,64 @@ else:
             if plate_fit is not None:
                 bbox = plate_fit["bbox"]
 
-        # ── 수동 재지정 ──────────────────────────────────────
+        # ── 가장자리 직접 조정 ────────────────────────────────
         auto_box = tuple(int(v) for v in bbox)
         if st.session_state.get("plate_sig") != auto_box:
             st.session_state["plate_sig"] = auto_box
-            st.session_state["man_cx"] = auto_box[0] + auto_box[2] // 2
-            st.session_state["man_cy"] = auto_box[1] + auto_box[3] // 2
-            st.session_state["man_w"] = max(6, auto_box[2])
-            st.session_state["man_h"] = max(6, auto_box[3])
+            st.session_state["edge_l"] = auto_box[0]
+            st.session_state["edge_r"] = auto_box[0] + auto_box[2]
+            st.session_state["edge_t"] = auto_box[1]
+            st.session_state["edge_b"] = auto_box[1] + auto_box[3]
 
-        with st.expander("✏️ 플레이트 위치·크기 직접 고치기"):
-            st.caption("자동 맞춤이 어긋났을 때 숫자로 바로잡습니다. "
-                       "아래 확대 그림을 보면서 맞추세요.")
-            mc1, mc2, mc3, mc4 = st.columns(4)
-            with mc1:
-                st.number_input("중심 X (px)", 0, max(1, info.width), step=1, key="man_cx")
-            with mc2:
-                st.number_input("중심 Y (px)", 0, max(1, info.height), step=1, key="man_cy")
-            with mc3:
-                st.number_input("가로 지름 (px)", 6, max(10, info.width), step=1, key="man_w")
-            with mc4:
-                st.number_input("세로 지름 (px)", 6, max(10, info.height), step=1, key="man_h")
-            rb1, rb2 = st.columns([1, 2])
-            with rb1:
-                if st.button("↺ 자동값으로 되돌리기"):
-                    st.session_state.pop("plate_sig", None)
-                    st.rerun()
-            with rb2:
-                if mode.startswith("이미지") and st.button("✎ 박스 다시 그리기"):
-                    st.session_state.pop("drag_bbox", None)
-                    st.session_state.pop("plate_sig", None)
-                    reset_results()
-                    st.rerun()
+        with st.expander("✏️ 원판 가장자리 직접 맞추기 (위·아래·좌·우)"):
+            st.caption("− / + 는 1픽셀씩 움직입니다. 아래 확대 그림의 "
+                       "**주황 타원**이 원판 테두리에 겹치도록 네 변을 맞추세요. "
+                       "가로/세로 비가 사선 촬영 보정에 그대로 쓰이므로 정확할수록 좋습니다.")
+            ec = st.columns(4)
+            with ec[0]:
+                st.number_input("⬅ 왼쪽 가장자리", 0, max(1, info.width - 1),
+                                step=1, key="edge_l")
+            with ec[1]:
+                st.number_input("오른쪽 가장자리 ➡", 1, max(2, info.width),
+                                step=1, key="edge_r")
+            with ec[2]:
+                st.number_input("⬆ 위쪽 가장자리", 0, max(1, info.height - 1),
+                                step=1, key="edge_t")
+            with ec[3]:
+                st.number_input("아래쪽 가장자리 ⬇", 1, max(2, info.height),
+                                step=1, key="edge_b")
+            if st.button("↺ 자동 맞춤값으로 되돌리기"):
+                st.session_state.pop("plate_sig", None)
+                st.rerun()
 
-        mw = int(st.session_state["man_w"])
-        mh = int(st.session_state["man_h"])
-        bbox = (int(st.session_state["man_cx"]) - mw // 2,
-                int(st.session_state["man_cy"]) - mh // 2, mw, mh)
+        el, er = int(st.session_state["edge_l"]), int(st.session_state["edge_r"])
+        et, eb = int(st.session_state["edge_t"]), int(st.session_state["edge_b"])
+        clamped = False
+        if er - el < 6:
+            er, clamped = el + 6, True
+        if eb - et < 6:
+            eb, clamped = et + 6, True
+        bbox = (el, et, er - el, eb - et)
         manual_edit = tuple(int(v) for v in bbox) != auto_box
+        if clamped:
+            st.caption("가장자리가 겹쳐 최소 크기(6 px)로 맞췄습니다.")
 
         px, py, pw, phh = bbox
         prev = first_frame.copy()
-        cv2.rectangle(prev, (px, py), (px + pw, py + phh), (52, 104, 235), 2)
-        cv2.ellipse(prev, (px + pw // 2, py + phh // 2), (max(1, pw // 2), max(1, phh // 2)),
+        mcx, mcy = px + pw // 2, py + phh // 2
+        cv2.rectangle(prev, (px, py), (px + pw, py + phh), (52, 104, 235), 1)
+        cv2.ellipse(prev, (mcx, mcy), (max(1, pw // 2), max(1, phh // 2)),
                     0, 0, 360, (235, 104, 52), 2)
-        cv2.drawMarker(prev, (px + pw // 2, py + phh // 2), (52, 104, 235),
-                       cv2.MARKER_CROSS, 14, 2)
+        cv2.drawMarker(prev, (mcx, mcy), (52, 104, 235), cv2.MARKER_CROSS, 14, 1)
+        # 네 가장자리 위치를 눈에 띄게 표시 (좌·우·위·아래 조정값과 대응)
+        for ex, ey in ((px, mcy), (px + pw, mcy), (mcx, py), (mcx, py + phh)):
+            cv2.circle(prev, (ex, ey), 4, (235, 104, 52), -1)
+            cv2.circle(prev, (ex, ey), 5, (255, 255, 255), 1)
         pc1, pc2 = st.columns([2, 1])
         with pc1:
             st.image(bgr2pil(prev[max(0, py - 80):py + phh + 80,
                                   max(0, px - 80):px + pw + 80]),
-                     caption="지정된 영역 확대 — 주황 타원이 원판에 맞아야 합니다", width=360)
+                     caption="확대 — 주황 타원과 네 점이 원판 테두리에 맞아야 합니다", width=380)
         with pc2:
             st.metric("원판 크기", f"{pw} × {phh} px")
             if manual_edit:

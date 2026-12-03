@@ -219,9 +219,32 @@ def _move_cursor(delta: int):
 
 
 # ── 프레임 탐색기 ────────────────────────────────────────
-st.markdown("**영상 넘겨 보기** — 원하는 시점을 찾아 아래 버튼으로 시작/끝을 지정하세요.")
+# ── 영상 재생기 ─────────────────────────────────────────
+try:
+    _vsize = os.path.getsize(video_path)
+except OSError:
+    _vsize = 0
 
-nav = st.columns([1, 1, 1, 1, 1, 3])
+if _vsize and _vsize <= 60_000_000:
+    st.markdown("**① 재생해 보며 원하는 지점 찾기**")
+    _html, _h = V.player_html(open(video_path, "rb").read(), fps, theme_name(),
+                              info.width, info.height, 380)
+    embed_html(_html, height=_h)
+    st.caption("재생/정지, 0.1x~2x 배속, 한 프레임씩 이동이 됩니다. "
+               "재생기 오른쪽 아래에 **현재 프레임 번호**가 표시되니, "
+               "그 번호를 아래 **프레임 번호** 칸에 넣으면 바로 그 지점으로 갑니다.")
+elif _vsize:
+    st.info(f"영상이 커서({_vsize/1_000_000:.0f} MB) 재생기를 띄우지 않았습니다. "
+            "아래 버튼과 슬라이더로 프레임을 넘겨 보세요.")
+
+st.markdown("**② 프레임 단위로 맞추고 구간 지정하기**")
+
+
+def _sync_cursor_num():
+    st.session_state["cursor"] = int(np.clip(st.session_state["cursor_num"], 0, last_frame))
+
+
+nav = st.columns([1, 1, 1, 1, 1, 1.6, 3])
 with nav[0]:
     if st.button("⏮", help="처음으로", **WIDE):
         st.session_state["cursor"] = 0
@@ -243,6 +266,11 @@ with nav[4]:
         _move_cursor(sec)
         st.rerun()
 with nav[5]:
+    st.session_state["cursor_num"] = int(st.session_state["cursor"])
+    st.number_input("프레임 번호", 0, last_frame, key="cursor_num",
+                    step=1, on_change=_sync_cursor_num,
+                    label_visibility="collapsed")
+with nav[6]:
     cur = st.slider("재생 위치 (프레임)", 0, last_frame, key="cursor",
                     label_visibility="collapsed")
 
@@ -295,20 +323,6 @@ with pv_side:
     if end_frame_img is not None:
         st.image(preview_pil(end_frame_img, 360),
                  caption=f"■ 끝 {f_end} ({f_end / fps:.2f}s)", **WIDE)
-
-# ── 빠르게 훑어보기용 재생기 ──────────────────────────────
-try:
-    _vsize = os.path.getsize(video_path)
-except OSError:
-    _vsize = 0
-if _vsize and _vsize <= 40_000_000:
-    with st.expander("▶ 영상 재생해 보기 (배속·프레임 이동 지원)"):
-        st.caption("재생하면서 원하는 지점을 찾고, **화면에 표시되는 프레임 번호**를 "
-                   "위 '재생 위치' 슬라이더에 맞춘 뒤 시작/끝으로 지정하세요.")
-        with open(video_path, "rb") as _f:
-            _vdata = _f.read()
-        _html, _h = V.player_html(_vdata, fps, theme_name(), info.width, info.height, 420)
-        embed_html(_html, height=_h)
 
 if f_end - f_start < 10:
     st.warning("구간이 너무 짧습니다. 최소 10프레임 이상 남겨 주세요.")

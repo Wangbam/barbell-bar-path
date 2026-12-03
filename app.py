@@ -81,6 +81,28 @@ def cached_frame(path: str, index: int):
     return T.read_frame(path, int(index))
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def cached_preview_video(path: str, mtime: float, nframes: int):
+    """
+    브라우저가 재생할 수 있는 H.264 영상을 만들어 둔다.
+
+    휴대폰·캡처 프로그램의 mp4 는 코덱이 제각각이라(mpeg4, HEVC 등) 그대로 심으면
+    까만 화면만 나온다. 프레임은 건너뛰지 않으므로 프레임 번호가 원본과 일치한다.
+    """
+    try:
+        if os.path.getsize(path) > 300_000_000 or nframes > 4000:
+            return None
+        out = os.path.join(tempfile.mkdtemp(prefix="prev_"), "preview.mp4")
+        ok, n = V.transcode_preview(path, out, 720)
+        if not ok:
+            return None
+        with open(out, "rb") as f:
+            data = f.read()
+        return data if len(data) <= 60_000_000 else None
+    except Exception:
+        return None
+
+
 @st.cache_data(show_spinner=False, max_entries=32)
 def cached_plate_fit(path: str, index: int, bbox: tuple):
     """원판 타원 맞춤 결과를 캐시한다 (위젯을 움직일 때마다 다시 계산하지 않도록)."""
@@ -219,25 +241,25 @@ def _move_cursor(delta: int):
 
 
 # ── 프레임 탐색기 ────────────────────────────────────────
-# ── 영상 재생기 ─────────────────────────────────────────
+# ── 영상 재생기 (브라우저 재생용으로 변환해서 띄운다) ─────
 try:
-    _vsize = os.path.getsize(video_path)
+    _mtime = os.path.getmtime(video_path)
 except OSError:
-    _vsize = 0
+    _mtime = 0.0
 
-if _vsize and _vsize <= 60_000_000:
-    st.markdown("**① 재생해 보며 원하는 지점 찾기**")
-    _html, _h = V.player_html(open(video_path, "rb").read(), fps, theme_name(),
-                              info.width, info.height, 380)
+with st.spinner("재생용 영상 준비 중…"):
+    _preview = cached_preview_video(video_path, _mtime, info.n_frames)
+
+if _preview:
+    _html, _h = V.player_html(_preview, fps, theme_name(),
+                              info.width, info.height, 400)
     embed_html(_html, height=_h)
-    st.caption("재생/정지, 0.1x~2x 배속, 한 프레임씩 이동이 됩니다. "
-               "재생기 오른쪽 아래에 **현재 프레임 번호**가 표시되니, "
-               "그 번호를 아래 **프레임 번호** 칸에 넣으면 바로 그 지점으로 갑니다.")
-elif _vsize:
-    st.info(f"영상이 커서({_vsize/1_000_000:.0f} MB) 재생기를 띄우지 않았습니다. "
+    st.caption("재생하다 멈춘 지점의 **프레임 번호**가 재생기 오른쪽에 크게 표시됩니다. "
+               "그 번호를 아래 **프레임 번호** 칸에 넣고 시작/끝으로 지정하세요. "
+               "아래 버튼으로도 1프레임·1초씩 넘길 수 있습니다.")
+else:
+    st.info("이 영상은 재생기를 띄우지 못했습니다(용량이 크거나 코덱을 변환할 수 없음). "
             "아래 버튼과 슬라이더로 프레임을 넘겨 보세요.")
-
-st.markdown("**② 프레임 단위로 맞추고 구간 지정하기**")
 
 
 def _sync_cursor_num():

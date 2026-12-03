@@ -3,7 +3,9 @@ import cv2, numpy as np
 
 W, H, FPS, DUR = 720, 960, 60, 3.0
 N = int(FPS * DUR)
-out = cv2.VideoWriter("test_lift.mp4", cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
+# 브라우저에서 바로 재생되도록 H.264 로 저장한다 (mp4v 는 크롬에서 재생되지 않는다)
+import viz as _V
+_write, _close, _ = _V._open_writer("test_lift.mp4", FPS, (W, H))
 rng = np.random.default_rng(0)
 bg = (rng.integers(150, 175, (H, W, 3))).astype(np.uint8)
 cv2.rectangle(bg, (0, H-120), (W, H), (110, 110, 115), -1)
@@ -29,6 +31,6 @@ for i in range(N):
     cv2.circle(f, (cx, cy), R, (25, 25, 30), 3)
     cv2.circle(f, (cx, cy), R // 2, (200, 200, 205), -1)
     cv2.line(f, (cx - R, cy), (cx + R, cy), (140, 140, 145), 2)
-    out.write(f)
-out.release()
+    _write(f)
+_close()
 print("test_lift.mp4 생성 완료", N, "프레임")

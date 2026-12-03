@@ -228,6 +228,57 @@ def _open_writer(out_path: str, fps: float, size: tuple[int, int]):
     raise RuntimeError("영상 저장용 코덱을 찾을 수 없습니다. imageio-ffmpeg 를 설치하세요.")
 
 
+def transcode_preview(src: str, dst: str, max_width: int = 720,
+                      progress=None) -> tuple[bool, int]:
+    """
+    원본 영상을 브라우저가 재생할 수 있는 H.264 로 다시 인코딩한다.
+
+    휴대폰·캡처 프로그램이 만든 mp4 는 코덱이 제각각이라(mpeg4, HEVC 등)
+    브라우저에서 까맣게만 보이는 경우가 많다. 프레임은 하나도 건너뛰지 않으므로
+    재생기에 표시되는 프레임 번호가 원본과 정확히 일치한다.
+
+    반환: (성공 여부, 기록한 프레임 수)
+    """
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        return False, 0
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    if w <= 0 or h <= 0:
+        cap.release()
+        return False, 0
+
+    ow, oh = w, h
+    if max_width and w > max_width:
+        ow = int(max_width)
+        oh = int(round(h * ow / w / 2) * 2)
+
+    try:
+        write, close, playable = _open_writer(dst, fps, (ow, oh))
+    except Exception:
+        cap.release()
+        return False, 0
+
+    n = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if (ow, oh) != (w, h):
+                frame = cv2.resize(frame, (ow, oh), interpolation=cv2.INTER_AREA)
+            write(frame)
+            n += 1
+            if progress and total and n % 30 == 0:
+                progress(min(1.0, n / total), f"재생용 변환 중… {n}/{total}")
+    finally:
+        cap.release()
+        close()
+    return (playable and n > 0), n
+
+
 def export_annotated_video(video_path: str, rows: list[dict], df: pd.DataFrame,
                            out_path: str, fps: float, progress=None,
                            max_width: Optional[int] = None,
@@ -323,15 +374,22 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
              margin-top: 8px; }}
   .bp-ctl button {{ font-size: 13px; padding: 6px 11px; cursor: pointer;
                     border: 1px solid {c['grid']}; background: {c['surface']};
-                    color: {c['text']}; border-radius: 7px; line-height: 1; }}
+                    color: {c['text']}; border-radius: 7px; line-height: 1.2; }}
   .bp-ctl button:hover {{ border-color: {c['s1']}; color: {c['s1']}; }}
   .bp-ctl button.bp-play {{ background: {c['s1']}; border-color: {c['s1']};
-                            color: #fff; min-width: 74px; font-weight: 600; }}
+                            color: #fff; min-width: 118px; height: 76px;
+                            font-size: 17px; font-weight: 700; }}
+  .bp-stack {{ display: flex; flex-direction: column; gap: 4px; }}
+  .bp-stack button {{ height: 36px; min-width: 104px; font-size: 13px; }}
   .bp-ctl select {{ font-size: 13px; padding: 5px 8px; border-radius: 7px;
                     border: 1px solid {c['grid']}; background: {c['surface']};
                     color: {c['text']}; }}
-  .bp-time {{ font-variant-numeric: tabular-nums; font-size: 12px;
-              color: {c['text2']}; margin-left: auto; }}
+  .bp-time {{ font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 700;
+              color: {c['text']}; margin-left: auto; padding: 10px 14px;
+              border: 1px solid {c['grid']}; border-radius: 8px;
+              background: {c['surface']}; text-align: right; line-height: 1.35; }}
+  .bp-time small {{ display: block; font-size: 11px; font-weight: 500;
+                    color: {c['text2']}; }}
   .bp-seek {{ width: 100%; margin-top: 8px; accent-color: {c['s1']}; }}
   .bp-lab {{ font-size: 12px; color: {c['text2']}; }}
 </style>
@@ -341,10 +399,12 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
   </div>
   <input class="bp-seek" id="bpseek" type="range" min="0" max="1000" value="0" step="1">
   <div class="bp-ctl">
-    <button id="bpstart" title="처음으로">⏮</button>
-    <button id="bpprev" title="이전 프레임">◀ 프레임</button>
     <button class="bp-play" id="bpplay">▶ 재생</button>
-    <button id="bpnext" title="다음 프레임">프레임 ▶</button>
+    <div class="bp-stack">
+      <button id="bpnext" title="다음 프레임">프레임 ▶</button>
+      <button id="bpprev" title="이전 프레임">◀ 프레임</button>
+    </div>
+    <button id="bpstart" title="처음으로">⏮ 처음</button>
     <span class="bp-lab">속도</span>
     <select id="bprate">
       <option value="0.1">0.1x</option>
@@ -355,7 +415,7 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
       <option value="2">2x</option>
     </select>
     <label class="bp-lab"><input type="checkbox" id="bploop" checked> 반복</label>
-    <span class="bp-time" id="bptime">0.00s · 0 프레임</span>
+    <span class="bp-time" id="bptime">0 프레임<small>0.00 s</small></span>
   </div>
 </div>
 <script>
@@ -371,7 +431,7 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
 
   function label() {{
     const t = v.currentTime || 0;
-    time.textContent = t.toFixed(2) + 's · ' + Math.round(t * FPS) + ' 프레임';
+    time.innerHTML = Math.round(t * FPS) + ' 프레임<small>' + t.toFixed(2) + ' s</small>';
   }}
   function step(n) {{ v.pause(); v.currentTime = Math.max(0,
       Math.min((v.duration || 0) - 0.001, (v.currentTime || 0) + n / FPS)); }}
@@ -393,7 +453,14 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
   seek.oninput = () => {{ dragging = true;
     if (v.duration) {{ v.currentTime = v.duration * seek.value / 1000; label(); }} }};
   seek.onchange = () => {{ dragging = false; }};
-  v.onloadedmetadata = label;
+  v.onloadedmetadata = () => {{
+    // 첫 프레임을 그려 두지 않으면 재생 전까지 검은 화면만 보인다
+    try {{ v.currentTime = 0.001; }} catch (e) {{}}
+    label();
+  }};
+  v.onerror = () => {{
+    time.innerHTML = '재생 불가<small>코덱 문제</small>';
+  }};
 }})();
 </script>
 """

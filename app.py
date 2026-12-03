@@ -72,27 +72,13 @@ def cached_frame(path: str, index: int):
     return T.read_frame(path, int(index))
 
 
-def fit_circle(frame, bbox, pad: int = 12):
-    """지정 박스 주변에서 플레이트 단면(원)을 찾아 박스를 정밀 보정한다."""
-    x, y, w, h = [int(v) for v in bbox]
-    H, W = frame.shape[:2]
-    x0, y0 = max(0, x - pad), max(0, y - pad)
-    x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
-    roi = frame[y0:y1, x0:x1]
-    if roi.size == 0:
+@st.cache_data(show_spinner=False, max_entries=32)
+def cached_plate_fit(path: str, index: int, bbox: tuple):
+    """원판 타원 맞춤 결과를 캐시한다 (위젯을 움직일 때마다 다시 계산하지 않도록)."""
+    frame = T.read_frame(path, int(index))
+    if frame is None:
         return None
-    gray = cv2.medianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), 5)
-    rmax = int(max(w, h) * 0.8)
-    rmin = max(4, int(min(w, h) * 0.25))
-    circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, dp=1.2,
-                               minDist=max(10, rmin), param1=120, param2=30,
-                               minRadius=rmin, maxRadius=rmax)
-    if circles is None:
-        return None
-    cx0, cy0 = w / 2 + pad, h / 2 + pad
-    best = min(circles[0], key=lambda c: (c[0] - cx0) ** 2 + (c[1] - cy0) ** 2)
-    cx, cy, r = float(best[0]) + x0, float(best[1]) + y0, float(best[2])
-    return (int(cx - r), int(cy - r), int(2 * r), int(2 * r))
+    return T.fit_plate_ellipse(frame, bbox)
 
 
 def reset_results():
@@ -136,6 +122,11 @@ if uploaded is None and not use_demo:
 
 측면에서 보면 플레이트는 원으로 보입니다. 이 원의 중심을 바벨 중심으로 간주하여 궤적을 추적합니다.
 강의실에서 폼롤러로 대체하는 경우에도 동일하게 동작합니다. 지름 값만 실측해서 넣으세요.
+
+**사선에서 찍어도 괜찮습니다.** 비스듬히 보면 원판이 타원으로 보이는데,
+원판은 실제로 완전한 원이므로 그 **가로/세로 비가 곧 촬영 각도**입니다.
+이 앱은 그 비를 자동으로 재어 수평 압축을 되돌립니다. 각도를 입력할 필요는 없습니다.
+다만 카메라를 **위아래로 기울이는 것**은 보정할 수 없으니 삼각대를 수평으로 맞춰 주세요.
         """
     )
     st.stop()
@@ -327,10 +318,13 @@ else:
 
     # 박스 안에서 원형(플레이트) 자동 보정
     if bbox is not None:
-        if st.checkbox("박스 안에서 원형 자동 보정 (지름 측정 정확도 ↑)", value=True):
-            fit = fit_circle(first_frame, bbox)
-            if fit is not None:
-                bbox = fit
+        plate_fit = None
+        if st.checkbox("원판 자동 맞춤 (지름 측정 정확도 ↑ · 사선 보정 근거)", value=True,
+                       help="원판 테두리를 타원으로 정밀하게 재어 박스를 맞춥니다. "
+                            "이때 얻는 가로/세로 비가 사선 촬영 보정에 쓰입니다."):
+            plate_fit = cached_plate_fit(video_path, int(f_start), tuple(int(v) for v in bbox))
+            if plate_fit is not None:
+                bbox = plate_fit["bbox"]
         px, py, pw, phh = bbox
         prev = first_frame.copy()
         cv2.rectangle(prev, (px, py), (px + pw, py + phh), (52, 104, 235), 2)
@@ -342,7 +336,14 @@ else:
                      caption="지정된 영역 확대", width=360)
         with pc2:
             st.metric("박스 크기", f"{pw} × {phh} px")
-            st.caption(f"지름 {roller_cm} cm 기준 → 약 {pw / (roller_cm/100):.0f} px/m")
+            if plate_fit is not None:
+                st.caption(f"원판 가로/세로 비 **{plate_fit['ratio']:.3f}** → "
+                           f"추정 촬영 각도 약 **{plate_fit['angle_deg']:.0f}°**")
+                st.caption(f"지름 {roller_cm} cm 기준 → 약 "
+                           f"{plate_fit['h_px'] / (roller_cm/100):.0f} px/m (수직축)")
+            else:
+                st.caption(f"지름 {roller_cm} cm 기준 → 약 {pw / (roller_cm/100):.0f} px/m")
+                st.caption("원판 테두리를 찾지 못했습니다. 박스를 원판에 더 맞게 그려 주세요.")
 
     # YOLO 후보 제안
     if "YOLO" in method:
@@ -405,11 +406,26 @@ if run:
             st.error("추적된 프레임이 너무 적습니다. 구간이나 ROI를 다시 확인하세요.")
             st.stop()
 
-        sizes = np.array([r["w_px"] for r in rows])
-        px_per_m = float(np.median(sizes)) / (roller_cm / 100.0)
-        calib = A.Calibration(px_per_m=px_per_m,
-                              source=f"플레이트 지름 {roller_cm} cm ↔ 중앙값 {np.median(sizes):.1f} px",
-                              facing="left" if facing == "왼쪽" else "right")
+        d_m = roller_cm / 100.0
+        axes = T.measure_plate_axes(video_path, rows)
+        if axes is not None and 0.55 <= axes["ratio"] <= 1.05:
+            # 원판은 실제로 원이므로 가로/세로 비 = cos(촬영각).
+            # 축별로 축척을 따로 두면 사선 촬영의 수평 압축이 그대로 되돌아온다.
+            calib = A.Calibration(
+                px_per_m=axes["h_px"] / d_m,
+                px_per_m_x=axes["w_px"] / d_m,
+                angle_deg=axes["angle_deg"],
+                source=(f"원판 지름 {roller_cm} cm ↔ 화면상 "
+                        f"가로 {axes['w_px']:.1f} px · 세로 {axes['h_px']:.1f} px "
+                        f"({axes['n']}프레임 중앙값)"),
+                facing="left" if facing == "왼쪽" else "right")
+        else:
+            sizes = np.array([r["w_px"] for r in rows])
+            calib = A.Calibration(
+                px_per_m=float(np.median(sizes)) / d_m,
+                source=(f"플레이트 지름 {roller_cm} cm ↔ 중앙값 {np.median(sizes):.1f} px "
+                        f"(원판 테두리를 찾지 못해 사선 보정 없음)"),
+                facing="left" if facing == "왼쪽" else "right")
 
         df = A.build_kinematics(rows, fps, calib, info.height, smooth_win)
         phases = A.detect_phases(df)
@@ -437,7 +453,21 @@ if "df" in st.session_state:
 
     st.divider()
     st.subheader("4단계 · 결과")
-    st.caption(f"보정 근거: {calib.source} → {calib.px_per_m:.1f} px/m")
+    if calib.corrected:
+        st.caption(f"보정 근거: {calib.source} → 수직 {calib.px_per_m:.1f} px/m · "
+                   f"수평 {calib.ppm_x:.1f} px/m")
+        ang = calib.angle_deg or 0.0
+        if ang >= 35:
+            st.warning(f"원판이 많이 눌려 보입니다 — **추정 촬영 각도 약 {ang:.0f}°**. "
+                       "축별 보정을 적용했지만 이 정도로 비스듬하면 오차가 커집니다. "
+                       "가능하면 정측면에 가깝게 다시 촬영하세요.")
+        elif ang >= 8:
+            st.info(f"사선 촬영으로 판단됩니다 — **추정 촬영 각도 약 {ang:.0f}°**. "
+                    "원판의 가로/세로 비로 수평 압축을 보정했습니다.")
+        else:
+            st.caption(f"정측면에 가깝습니다 (추정 각도 약 {ang:.0f}°).")
+    else:
+        st.caption(f"보정 근거: {calib.source} → {calib.px_per_m:.1f} px/m")
 
     m = st.columns(4)
     m[0].metric("최대 높이", f"{summary['최대 높이(상승량, m)']*100:.1f} cm")

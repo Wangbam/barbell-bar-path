@@ -435,3 +435,176 @@ def detect_motion_span(path: str, start: int = 0, end: Optional[int] = None,
     if e <= s:
         return start, last
     return int(s), int(e)
+
+
+# ----------------------------------------------------------------------------
+# 원판(타원) 맞춤 — 사선 촬영 왜곡 보정의 근거
+# ----------------------------------------------------------------------------
+def _subpixel_peak(prof: np.ndarray, i: int) -> float:
+    """포물선 보간으로 피크 위치를 소수점 단위까지 잡는다."""
+    if i <= 0 or i >= len(prof) - 1:
+        return float(i)
+    a, b, c = float(prof[i - 1]), float(prof[i]), float(prof[i + 1])
+    d = a - 2.0 * b + c
+    if abs(d) < 1e-9:
+        return float(i)
+    return float(i) + 0.5 * (a - c) / d
+
+
+def fit_plate_ellipse(frame, bbox, pad: int = 20, iters: int = 2) -> Optional[dict]:
+    """
+    ROI 안에서 원판의 가로·세로 지름을 소수점 단위로 측정한다.
+
+    원판은 실제로 완전한 원이므로, 화면에서 타원으로 보인다면
+    그 가로/세로 비가 곧 촬영 각도의 cos 값이다.
+    이 비로 수평축과 수직축의 축척을 따로 잡으면 사선 촬영의 원근 압축을 보정할 수 있다.
+
+    중심을 지나는 가로선에서는 테두리가 수직이므로 |dI/dx| 가, 세로선에서는
+    |dI/dy| 가 가장 커진다. 그 봉우리를 양쪽에서 찾아 지름을 잰다.
+    원판이 어두운 바닥과 붙어 있어도 테두리의 밝기 변화만 보므로 분리된다.
+
+    반환: {"bbox", "w_px", "h_px", "ratio", "angle_deg", "quality"} 또는 None
+    """
+    x, y, w, h = [int(v) for v in bbox]
+    ref = float(max(w, h))
+    if ref < 10:
+        return None
+
+    H, W = frame.shape[:2]
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
+    roi = frame[y0:y1, x0:x1]
+    if roi.size == 0 or roi.shape[0] < 12 or roi.shape[1] < 12:
+        return None
+
+    gray = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    agx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    agy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    rh, rw = gray.shape
+
+    cx = (x + w / 2.0) - x0
+    cy = (y + h / 2.0) - y0
+    band = max(1, int(round(ref * 0.045)))
+    lo, hi = 0.25 * ref, 0.90 * ref
+
+    def edges(prof, c, limit):
+        """
+        중심 c 양옆에서 '가장 바깥쪽' 테두리 봉우리를 찾는다.
+        원판 안쪽의 구멍·허브·무늬도 봉우리를 만들기 때문에,
+        단순 최대값이 아니라 바깥에서 안쪽으로 훑어 처음 만나는 봉우리를 쓴다.
+        """
+        n = len(prof)
+        ref_level = float(prof.mean()) + 1e-9
+        out = []
+        for sign in (-1, 1):
+            a = int(round(c + sign * lo))
+            b = int(round(c + sign * hi))
+            s_, e_ = max(1, min(a, b)), min(n - 2, max(a, b))
+            if e_ - s_ < 2:
+                return None
+            seg = prof[s_:e_ + 1]
+            thr = max(float(seg.max()) * 0.45, ref_level * 2.0)
+            order = range(e_, s_ - 1, -1) if sign > 0 else range(s_, e_ + 1)
+            k = None
+            for i in order:
+                if prof[i] >= thr and prof[i] >= prof[i - 1] and prof[i] >= prof[i + 1]:
+                    k = i
+                    break
+            if k is None:
+                k = int(np.argmax(seg)) + s_
+            out.append((_subpixel_peak(prof, k), float(prof[k]) / ref_level))
+        return out
+
+    w_px = h_px = None
+    quality = 0.0
+    for _ in range(max(1, iters)):
+        icy, icx = int(round(cy)), int(round(cx))
+        r0, r1 = max(0, icy - band), min(rh, icy + band + 1)
+        c0, c1 = max(0, icx - band), min(rw, icx + band + 1)
+        if r1 - r0 < 1 or c1 - c0 < 1:
+            return None
+        row_prof = agx[r0:r1, :].mean(axis=0)
+        col_prof = agy[:, c0:c1].mean(axis=1)
+
+        ex = edges(row_prof, cx, rw)
+        ey = edges(col_prof, cy, rh)
+        if ex is None or ey is None:
+            return None
+        (xl, ql), (xr, qr) = ex
+        (yt, qt), (yb, qb) = ey
+        w_px, h_px = xr - xl, yb - yt
+        if w_px < 6 or h_px < 6:
+            return None
+        cx, cy = (xl + xr) / 2.0, (yt + yb) / 2.0
+        quality = float(min(ql, qr, qt, qb))
+
+    if quality < 2.0:          # 테두리가 뚜렷하지 않으면 신뢰하지 않는다
+        return None
+    if not (0.35 <= w_px / h_px <= 1.25):
+        return None
+
+    gxc, gyc = cx + x0, cy + y0
+    ratio = float(w_px / h_px)
+    angle = float(np.degrees(np.arccos(np.clip(ratio, 0.0, 1.0)))) if ratio <= 1.0 else 0.0
+    return {
+        "bbox": (int(round(gxc - w_px / 2)), int(round(gyc - h_px / 2)),
+                 int(round(w_px)), int(round(h_px))),
+        "w_px": float(w_px), "h_px": float(h_px),
+        "ratio": ratio, "angle_deg": angle, "quality": quality,
+    }
+
+
+def measure_plate_axes(path: str, rows: list[dict], n_samples: int = 9,
+                       lo: float = 0.12, hi: float = 0.85) -> Optional[dict]:
+    """
+    추적된 구간에서 여러 프레임의 원판 가로·세로 지름을 재어 중앙값을 돌려준다.
+
+    한 프레임만 보면 모션 블러·가림에 취약하므로 여러 장의 중앙값을 쓴다.
+    영상을 한 번만 순회하므로 빠르다.
+
+    반환: {"w_px", "h_px", "ratio", "angle_deg", "n", "frames"} 또는 None
+    """
+    if not rows:
+        return None
+    k = max(3, int(n_samples))
+    picks = np.unique(np.linspace(len(rows) * lo, len(rows) * hi - 1, k).astype(int))
+    picks = [p for p in picks if 0 <= p < len(rows)]
+    want = {rows[p]["frame"]: rows[p] for p in picks}
+    if not want:
+        return None
+
+    cap = cv2.VideoCapture(path)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, int(min(want)))
+    idx = int(min(want))
+    last = int(max(want))
+    ws: list[float] = []
+    hs: list[float] = []
+    used: list[int] = []
+    while idx <= last:
+        ok = cap.grab()
+        if not ok:
+            break
+        if idx in want:
+            ok, frame = cap.retrieve()
+            if ok:
+                r = want[idx]
+                box = (int(r["x_px"] - r["w_px"] / 2), int(r["y_px"] - r["h_px"] / 2),
+                       int(r["w_px"]), int(r["h_px"]))
+                e = fit_plate_ellipse(frame, box)
+                if e is not None:
+                    ws.append(e["w_px"])
+                    hs.append(e["h_px"])
+                    used.append(idx)
+        idx += 1
+    cap.release()
+
+    if len(ws) < 3:
+        return None
+    w_px = float(np.median(ws))
+    h_px = float(np.median(hs))
+    if w_px < 6 or h_px < 6:
+        return None
+    ratio = w_px / h_px
+    angle = float(np.degrees(np.arccos(np.clip(ratio, 0.0, 1.0)))) if ratio <= 1.0 else 0.0
+    return {"w_px": w_px, "h_px": h_px, "ratio": float(ratio),
+            "angle_deg": angle, "n": len(ws), "frames": used}

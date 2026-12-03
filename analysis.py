@@ -48,14 +48,32 @@ def smooth(arr: np.ndarray, window: int = 9, poly: int = 2) -> np.ndarray:
 # ----------------------------------------------------------------------------
 @dataclass
 class Calibration:
-    px_per_m: float          # 픽셀 → 미터 환산 계수
-    source: str              # 보정 근거 설명
-    facing: str = "left"     # 리프터가 바라보는 방향 ('left' 또는 'right')
+    """
+    픽셀 → 미터 환산 계수.
+
+    사선 촬영에서는 원판이 타원으로 보이므로 수평축이 cos(각도)만큼 압축된다.
+    이때 수평·수직 축척을 따로 두면 압축을 그대로 되돌릴 수 있다.
+      · px_per_m   : 수직축 (원판의 세로 지름 기준)
+      · px_per_m_x : 수평축 (원판의 가로 지름 기준). None 이면 수직과 동일(등방)
+    """
+    px_per_m: float
+    source: str
+    facing: str = "left"             # 리프터가 바라보는 방향 ('left' 또는 'right')
+    px_per_m_x: Optional[float] = None
+    angle_deg: Optional[float] = None   # 원판 가로/세로 비에서 추정한 촬영 각도
 
     @property
     def sign_x(self) -> int:
         """리프터 앞쪽(정면)을 + 로 만드는 부호."""
         return -1 if self.facing == "left" else 1
+
+    @property
+    def ppm_x(self) -> float:
+        return float(self.px_per_m_x) if self.px_per_m_x else float(self.px_per_m)
+
+    @property
+    def corrected(self) -> bool:
+        return self.px_per_m_x is not None and abs(self.ppm_x - self.px_per_m) > 1e-9
 
 
 def build_kinematics(rows: list[dict], fps: float, calib: Calibration,
@@ -68,9 +86,11 @@ def build_kinematics(rows: list[dict], fps: float, calib: Calibration,
     df["t"] = (df["frame"] - df["frame"].iloc[0]) / float(fps)
 
     # 이미지 좌표(y는 아래로 증가) → 물리 좌표(y는 위로 증가), 단위 m
-    ppm = float(calib.px_per_m)
-    x_m = df["x_px"].to_numpy() / ppm
-    y_m = (frame_height - df["y_px"].to_numpy()) / ppm
+    # 축별 축척을 따로 적용해 사선 촬영의 수평 압축을 되돌린다
+    ppm_y = float(calib.px_per_m)
+    ppm_x = float(calib.ppm_x)
+    x_m = df["x_px"].to_numpy() / ppm_x
+    y_m = (frame_height - df["y_px"].to_numpy()) / ppm_y
 
     # 시작 위치를 원점으로, 리프터 앞쪽이 +x 가 되도록
     x_rel = calib.sign_x * (x_m - x_m[0])

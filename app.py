@@ -67,6 +67,15 @@ def bgr2pil(frame) -> Image.Image:
     return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
 
+def preview_pil(frame, max_w: int = 640) -> Image.Image:
+    """미리보기용 축소 이미지. 프레임을 넘길 때마다 원본을 보내면 느려진다."""
+    h, w = frame.shape[:2]
+    if w > max_w:
+        frame = cv2.resize(frame, (max_w, max(1, int(round(h * max_w / w)))),
+                           interpolation=cv2.INTER_AREA)
+    return bgr2pil(frame)
+
+
 @st.cache_data(show_spinner=False, max_entries=64)
 def cached_frame(path: str, index: int):
     return T.read_frame(path, int(index))
@@ -197,24 +206,81 @@ st.caption("영상 앞부분의 준비동작을 잘라내고 **실제 리프트 
            "구간을 좁힐수록 추적도 빨라지고 국면 검출도 정확해집니다.")
 
 last_frame = max(0, info.n_frames - 1)
+sec = max(1, int(round(fps)))          # 1초에 해당하는 프레임 수
+
 if "span_slider" not in st.session_state:
     st.session_state["span_slider"] = (0, last_frame)
+if "cursor" not in st.session_state:
+    st.session_state["cursor"] = 0
 
-sc1, sc2 = st.columns([3, 1])
-with sc2:
-    if st.button("🔎 움직임 자동 감지", **WIDE):
-        with st.spinner("영상을 훑어 정지 구간을 찾는 중…"):
-            st.session_state["span_slider"] = T.detect_motion_span(video_path)
-        reset_results()
+
+def _move_cursor(delta: int):
+    st.session_state["cursor"] = int(np.clip(st.session_state["cursor"] + delta, 0, last_frame))
+
+
+# ── 프레임 탐색기 ────────────────────────────────────────
+st.markdown("**영상 넘겨 보기** — 원하는 시점을 찾아 아래 버튼으로 시작/끝을 지정하세요.")
+
+nav = st.columns([1, 1, 1, 1, 1, 3])
+with nav[0]:
+    if st.button("⏮", help="처음으로", **WIDE):
+        st.session_state["cursor"] = 0
         st.rerun()
-    st.caption("정지 상태가 끝나는 지점을 찾아 구간을 제안합니다. "
-               "제안값은 슬라이더로 언제든 조정하세요.")
-with sc1:
-    f_start, f_end = st.slider("분석 구간 (프레임)", 0, last_frame, key="span_slider",
-                               help="왼쪽 손잡이 = 분석 시작 프레임, 오른쪽 = 분석 끝 프레임")
-    dur = (f_end - f_start + 1) / fps
-    st.caption(f"선택 구간: **{f_start} ~ {f_end}** 프레임 · "
-               f"{f_start / fps:.2f}s ~ {f_end / fps:.2f}s · 길이 {dur:.2f}초")
+with nav[1]:
+    if st.button("◀◀", help="1초 뒤로", **WIDE):
+        _move_cursor(-sec)
+        st.rerun()
+with nav[2]:
+    if st.button("◀", help="1프레임 뒤로", **WIDE):
+        _move_cursor(-1)
+        st.rerun()
+with nav[3]:
+    if st.button("▶", help="1프레임 앞으로", **WIDE):
+        _move_cursor(1)
+        st.rerun()
+with nav[4]:
+    if st.button("▶▶", help="1초 앞으로", **WIDE):
+        _move_cursor(sec)
+        st.rerun()
+with nav[5]:
+    cur = st.slider("재생 위치 (프레임)", 0, last_frame, key="cursor",
+                    label_visibility="collapsed")
+
+cur = int(st.session_state["cursor"])
+cur_img = cached_frame(video_path, cur)
+
+pv_main, pv_side = st.columns([2, 1])
+with pv_main:
+    if cur_img is not None:
+        st.image(preview_pil(cur_img, 720),
+                 caption=f"현재 위치 — {cur} 프레임 · {cur / fps:.2f}s", **WIDE)
+    sb = st.columns([1, 1, 1])
+    with sb[0]:
+        if st.button("▶ 여기를 **분석 시작**으로", **WIDE):
+            s0, e0 = st.session_state["span_slider"]
+            st.session_state["span_slider"] = (cur, max(cur + 10, e0))
+            reset_results()
+            st.rerun()
+    with sb[1]:
+        if st.button("■ 여기를 **분석 끝**으로", **WIDE):
+            s0, e0 = st.session_state["span_slider"]
+            st.session_state["span_slider"] = (min(s0, max(0, cur - 10)), cur)
+            reset_results()
+            st.rerun()
+    with sb[2]:
+        if st.button("🔎 움직임 자동 감지", **WIDE,
+                     help="정지 상태가 끝나는 지점을 찾아 구간을 제안합니다."):
+            with st.spinner("영상을 훑어 정지 구간을 찾는 중…"):
+                st.session_state["span_slider"] = T.detect_motion_span(video_path)
+            reset_results()
+            st.rerun()
+
+# ── 선택된 구간 ──────────────────────────────────────────
+f_start, f_end = st.slider("분석 구간 (프레임)", 0, last_frame, key="span_slider",
+                           help="양쪽 손잡이를 끌어 직접 조정할 수도 있습니다.")
+dur = (f_end - f_start + 1) / fps
+st.caption(f"선택 구간: **{f_start} ~ {f_end}** 프레임 · "
+           f"{f_start / fps:.2f}s ~ {f_end / fps:.2f}s · 길이 {dur:.2f}초")
 
 first_frame = cached_frame(video_path, f_start)
 end_frame_img = cached_frame(video_path, f_end)
@@ -222,14 +288,27 @@ if first_frame is None:
     st.error("시작 프레임을 읽을 수 없습니다. 다른 구간을 선택하세요.")
     st.stop()
 
-pv1, pv2 = st.columns(2)
-with pv1:
-    st.image(bgr2pil(first_frame),
-             caption=f"▶ 분석 시작 — {f_start} 프레임 ({f_start / fps:.2f}s)", **WIDE)
-with pv2:
+with pv_side:
+    st.caption("선택된 구간")
+    st.image(preview_pil(first_frame, 360),
+             caption=f"▶ 시작 {f_start} ({f_start / fps:.2f}s)", **WIDE)
     if end_frame_img is not None:
-        st.image(bgr2pil(end_frame_img),
-                 caption=f"■ 분석 끝 — {f_end} 프레임 ({f_end / fps:.2f}s)", **WIDE)
+        st.image(preview_pil(end_frame_img, 360),
+                 caption=f"■ 끝 {f_end} ({f_end / fps:.2f}s)", **WIDE)
+
+# ── 빠르게 훑어보기용 재생기 ──────────────────────────────
+try:
+    _vsize = os.path.getsize(video_path)
+except OSError:
+    _vsize = 0
+if _vsize and _vsize <= 40_000_000:
+    with st.expander("▶ 영상 재생해 보기 (배속·프레임 이동 지원)"):
+        st.caption("재생하면서 원하는 지점을 찾고, **화면에 표시되는 프레임 번호**를 "
+                   "위 '재생 위치' 슬라이더에 맞춘 뒤 시작/끝으로 지정하세요.")
+        with open(video_path, "rb") as _f:
+            _vdata = _f.read()
+        _html, _h = V.player_html(_vdata, fps, theme_name(), info.width, info.height, 420)
+        embed_html(_html, height=_h)
 
 if f_end - f_start < 10:
     st.warning("구간이 너무 짧습니다. 최소 10프레임 이상 남겨 주세요.")

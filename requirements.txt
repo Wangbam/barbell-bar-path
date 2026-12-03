@@ -1,7 +1,7 @@
 # 바벨 궤적 분석 — Streamlit Community Cloud / 로컬 공용
 # 설치:  pip install -r requirements.txt
 
-streamlit>=1.35
+streamlit>=1.68                          # 재생바 손잡이(양방향 컴포넌트)에 필요. 낮으면 단방향 재생기로 대체
 opencv-contrib-python-headless>=4.9,<5   # CSRT/KCF 트래커 포함. headless = 서버·로컬 모두 동작
 numpy>=1.24
 pandas>=2.0

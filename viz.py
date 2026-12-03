@@ -339,7 +339,8 @@ def export_annotated_video(video_path: str, rows: list[dict], df: pd.DataFrame,
 # 분석 영상 재생기 (재생 / 정지 / 속도 / 프레임 이동)
 # ----------------------------------------------------------------------------
 def player_html(video_bytes: bytes, fps: float, theme: str = "light",
-                vid_w: int = 0, vid_h: int = 0, disp_h: int = 560) -> tuple[str, int]:
+                vid_w: int = 0, vid_h: int = 0, disp_h: int = 560,
+                span: Optional[tuple[float, float]] = None) -> tuple[str, int]:
     """
     base64로 영상을 삽입한 자체 재생기 HTML을 만든다.
     영상 원본 비율 그대로 표시하므로 세로 영상에도 검은 여백이 생기지 않는다.
@@ -361,6 +362,11 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
     else:
         dh, dw = int(disp_h), 0
         size_css = f"max-height:{dh}px; max-width:100%; width:auto; height:auto;"
+
+    if span is not None:
+        span_js = "[%.6f, %.6f]" % (max(0.0, span[0]), min(1.0, span[1]))
+    else:
+        span_js = "null"
 
     html = f"""
 <style>
@@ -390,21 +396,42 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
               background: {c['surface']}; text-align: right; line-height: 1.35; }}
   .bp-time small {{ display: block; font-size: 11px; font-weight: 500;
                     color: {c['text2']}; }}
-  .bp-seek {{ width: 100%; margin-top: 8px; accent-color: {c['s1']}; }}
+  .bp-bar {{ position: relative; margin-top: 22px; }}
+  .bp-seek {{ width: 100%; accent-color: {c['s1']}; position: relative; z-index: 2; }}
+  .bp-span {{ position: absolute; top: 7px; height: 8px; border-radius: 4px;
+              background: rgba(235,104,52,0.35); pointer-events: none; z-index: 1; }}
+  .bp-mark {{ position: absolute; top: -16px; transform: translateX(-50%);
+              pointer-events: none; z-index: 3; text-align: center; }}
+  .bp-mark span {{ font-size: 10px; font-weight: 700; color: {c['s2']};
+                   background: {c['surface']}; padding: 0 3px; border-radius: 3px; }}
+  .bp-mark::after {{ content: ""; display: block; width: 2px; height: 20px;
+                     margin: 0 auto; background: {c['s2']}; }}
   .bp-lab {{ font-size: 12px; color: {c['text2']}; }}
 </style>
 <div class="bp-wrap">
   <div class="bp-stage">
     <video id="bpv" src="data:video/mp4;base64,{b64}" playsinline preload="metadata"></video>
   </div>
-  <input class="bp-seek" id="bpseek" type="range" min="0" max="1000" value="0" step="1">
+  <div class="bp-bar">
+    <div class="bp-span" id="bpspan"></div>
+    <div class="bp-mark" id="bpmks"><span>시작</span></div>
+    <div class="bp-mark" id="bpmke"><span>끝</span></div>
+    <input class="bp-seek" id="bpseek" type="range" min="0" max="1000" value="0" step="1">
+  </div>
   <div class="bp-ctl">
     <button class="bp-play" id="bpplay">▶ 재생</button>
     <div class="bp-stack">
       <button id="bpnext" title="다음 프레임">프레임 ▶</button>
       <button id="bpprev" title="이전 프레임">◀ 프레임</button>
     </div>
-    <button id="bpstart" title="처음으로">⏮ 처음</button>
+    <div class="bp-stack">
+      <button id="bpfwd" title="1초 앞으로">1초 ▶▶</button>
+      <button id="bpback" title="1초 뒤로">◀◀ 1초</button>
+    </div>
+    <div class="bp-stack">
+      <button id="bpstart" title="처음으로">⏮ 처음</button>
+      <button id="bpend" title="끝으로">끝 ⏭</button>
+    </div>
     <span class="bp-lab">속도</span>
     <select id="bprate">
       <option value="0.1">0.1x</option>
@@ -440,8 +467,12 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
   v.onplay  = () => {{ play.textContent = '⏸ 정지'; }};
   v.onpause = () => {{ play.textContent = '▶ 재생'; }};
   document.getElementById('bpstart').onclick = () => {{ v.currentTime = 0; label(); }};
+  document.getElementById('bpend').onclick = () => {{ v.pause();
+    v.currentTime = Math.max(0, (v.duration || 0) - 0.001); label(); }};
   document.getElementById('bpprev').onclick = () => step(-1);
   document.getElementById('bpnext').onclick = () => step(1);
+  document.getElementById('bpback').onclick = () => step(-FPS);
+  document.getElementById('bpfwd').onclick = () => step(FPS);
   rate.onchange = () => {{ v.playbackRate = parseFloat(rate.value); }};
   loop.onchange = () => {{ v.loop = loop.checked; }};
   v.loop = true;
@@ -453,6 +484,22 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
   seek.oninput = () => {{ dragging = true;
     if (v.duration) {{ v.currentTime = v.duration * seek.value / 1000; label(); }} }};
   seek.onchange = () => {{ dragging = false; }};
+  // 분석 구간을 재생바 위에 겹쳐 표시한다
+  const SPAN = {span_js};
+  function drawSpan() {{
+    const band = document.getElementById('bpspan');
+    const ms = document.getElementById('bpmks');
+    const me = document.getElementById('bpmke');
+    if (!SPAN) {{ band.style.display = 'none'; ms.style.display = 'none';
+                  me.style.display = 'none'; return; }}
+    const a = Math.max(0, Math.min(1, SPAN[0])), b = Math.max(0, Math.min(1, SPAN[1]));
+    band.style.left = (a * 100) + '%';
+    band.style.width = Math.max(0, (b - a) * 100) + '%';
+    ms.style.left = (a * 100) + '%';
+    me.style.left = (b * 100) + '%';
+  }}
+  drawSpan();
+
   v.onloadedmetadata = () => {{
     // 첫 프레임을 그려 두지 않으면 재생 전까지 검은 화면만 보인다
     try {{ v.currentTime = 0.001; }} catch (e) {{}}

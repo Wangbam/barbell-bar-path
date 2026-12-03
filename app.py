@@ -17,6 +17,7 @@ from PIL import Image
 import analysis as A
 import tracking as T
 import viz as V
+import player as PL
 
 st.set_page_config(page_title="바벨 궤적 분석 실습", page_icon="🏋️", layout="wide")
 
@@ -240,8 +241,19 @@ def _move_cursor(delta: int):
     st.session_state["cursor"] = int(np.clip(st.session_state["cursor"] + delta, 0, last_frame))
 
 
-# ── 프레임 탐색기 ────────────────────────────────────────
-# ── 영상 재생기 (브라우저 재생용으로 변환해서 띄운다) ─────
+def _set_span(kind: str):
+    s0, e0 = (int(x) for x in st.session_state["span_slider"])
+    c = int(st.session_state["cursor"])
+    if kind == "start":
+        a, b = c, max(c + 10, e0)
+    else:
+        a, b = min(s0, max(0, c - 10)), max(c, 10)
+    st.session_state["span_slider"] = (max(0, min(a, last_frame)),
+                                       max(0, min(b, last_frame)))
+    reset_results()
+
+
+# ── 영상 재생기 ─────────────────────────────────────────
 try:
     _mtime = os.path.getmtime(video_path)
 except OSError:
@@ -250,84 +262,97 @@ except OSError:
 with st.spinner("재생용 영상 준비 중…"):
     _preview = cached_preview_video(video_path, _mtime, info.n_frames)
 
-if _preview:
+_s0, _e0 = (int(x) for x in st.session_state["span_slider"])
+_cur0 = int(st.session_state["cursor"])
+_live = False
+
+if _preview and PL.available():
+    _url = PL.media_url(_preview)
+    if _url:
+        _live = True
+        _new_span, _new_cur = PL.mount(
+            _url, fps, info.n_frames, info.width, info.height,
+            (_s0, _e0), _cur0, dark=(theme_name() == "dark"), disp_h=400)
+
+        # 재생기 안에서 끌어 옮긴 값을 받아 Streamlit 상태에 반영한다.
+        if (_new_span and list(_new_span) != st.session_state.get("_bp_span_seen")
+                and len(_new_span) == 2):
+            st.session_state["_bp_span_seen"] = list(_new_span)
+            a, b = int(_new_span[0]), int(_new_span[1])
+            if (a, b) != (_s0, _e0):
+                st.session_state["span_slider"] = (max(0, a), min(last_frame, b))
+                reset_results()
+                st.rerun()
+        if _new_cur is not None and _new_cur != st.session_state.get("_bp_cur_seen"):
+            st.session_state["_bp_cur_seen"] = int(_new_cur)
+            if int(_new_cur) != _cur0:
+                st.session_state["cursor"] = int(np.clip(int(_new_cur), 0, last_frame))
+                st.rerun()
+
+        st.caption("재생바 안의 **주황색 ▶ / ■ 손잡이를 직접 끌어서** 분석 구간을 잡으세요. "
+                   "재생바를 클릭하면 그 지점으로 이동하고, 멈춘 위치를 "
+                   "**여기를 분석 시작/끝으로** 버튼으로 지정할 수도 있습니다.")
+
+if _preview and not _live:
+    _span_frac = ((_s0 / last_frame, _e0 / last_frame) if last_frame else None)
     _html, _h = V.player_html(_preview, fps, theme_name(),
-                              info.width, info.height, 400)
+                              info.width, info.height, 400, span=_span_frac)
     embed_html(_html, height=_h)
-    st.caption("재생하다 멈춘 지점의 **프레임 번호**가 재생기 오른쪽에 크게 표시됩니다. "
-               "그 번호를 아래 **프레임 번호** 칸에 넣고 시작/끝으로 지정하세요. "
-               "아래 버튼으로도 1프레임·1초씩 넘길 수 있습니다.")
-else:
+    st.caption("재생바 위의 **주황 띠와 시작·끝 표시**가 현재 분석 구간입니다. "
+               "재생하다 멈춘 지점의 **프레임 번호**가 오른쪽에 크게 뜨니, "
+               "그 번호를 아래 **프레임 번호** 칸에 넣고 시작/끝으로 지정하세요.")
+elif not _preview:
     st.info("이 영상은 재생기를 띄우지 못했습니다(용량이 크거나 코덱을 변환할 수 없음). "
             "아래 버튼과 슬라이더로 프레임을 넘겨 보세요.")
 
+# ── 구간 지정 버튼 ──────────────────────────────────────
+# 재생기 안에 같은 버튼이 있을 때는(=_live) 중복으로 띄우지 않는다.
+sb = st.columns([1, 1, 1]) if not _live else [None, None, st.container()]
+if not _live:
+    with sb[0]:
+        if st.button("▶ 이 프레임을 **분석 시작**으로", **WIDE):
+            _set_span("start")
+            st.rerun()
+    with sb[1]:
+        if st.button("■ 이 프레임을 **분석 끝**으로", **WIDE):
+            _set_span("end")
+            st.rerun()
+with sb[2]:
+    if st.button("🔎 움직임 자동 감지", **WIDE,
+                 help="정지 상태가 끝나는 지점을 찾아 구간을 제안합니다."):
+        with st.spinner("영상을 훑어 정지 구간을 찾는 중…"):
+            st.session_state["span_slider"] = T.detect_motion_span(video_path)
+        reset_results()
+        st.rerun()
 
+# ── 프레임 이동 ─────────────────────────────────────────
 def _sync_cursor_num():
     st.session_state["cursor"] = int(np.clip(st.session_state["cursor_num"], 0, last_frame))
 
 
-nav = st.columns([1, 1, 1, 1, 1, 1.6, 3])
-with nav[0]:
-    if st.button("⏮", help="처음으로", **WIDE):
-        st.session_state["cursor"] = 0
-        st.rerun()
-with nav[1]:
-    if st.button("◀◀", help="1초 뒤로", **WIDE):
-        _move_cursor(-sec)
-        st.rerun()
-with nav[2]:
-    if st.button("◀", help="1프레임 뒤로", **WIDE):
-        _move_cursor(-1)
-        st.rerun()
-with nav[3]:
-    if st.button("▶", help="1프레임 앞으로", **WIDE):
-        _move_cursor(1)
-        st.rerun()
-with nav[4]:
-    if st.button("▶▶", help="1초 앞으로", **WIDE):
-        _move_cursor(sec)
-        st.rerun()
-with nav[5]:
+nav = st.columns([1, 1, 1, 1, 1, 1, 1.6, 3])
+_steps = [("⏮", "처음으로", -10**9), ("◀◀", "1초 뒤로", -sec), ("◀", "1프레임 뒤로", -1),
+          ("▶", "1프레임 앞으로", 1), ("▶▶", "1초 앞으로", sec), ("⏭", "끝으로", 10**9)]
+for i, (lab, tip, delta) in enumerate(_steps):
+    with nav[i]:
+        if st.button(lab, help=tip, key=f"nav_{i}", **WIDE):
+            _move_cursor(delta)
+            st.rerun()
+with nav[6]:
     st.session_state["cursor_num"] = int(st.session_state["cursor"])
     st.number_input("프레임 번호", 0, last_frame, key="cursor_num",
                     step=1, on_change=_sync_cursor_num,
                     label_visibility="collapsed")
-with nav[6]:
+with nav[7]:
     cur = st.slider("재생 위치 (프레임)", 0, last_frame, key="cursor",
                     label_visibility="collapsed")
 
 cur = int(st.session_state["cursor"])
 cur_img = cached_frame(video_path, cur)
 
-pv_main, pv_side = st.columns([2, 1])
-with pv_main:
-    if cur_img is not None:
-        st.image(preview_pil(cur_img, 720),
-                 caption=f"현재 위치 — {cur} 프레임 · {cur / fps:.2f}s", **WIDE)
-    sb = st.columns([1, 1, 1])
-    with sb[0]:
-        if st.button("▶ 여기를 **분석 시작**으로", **WIDE):
-            s0, e0 = st.session_state["span_slider"]
-            st.session_state["span_slider"] = (cur, max(cur + 10, e0))
-            reset_results()
-            st.rerun()
-    with sb[1]:
-        if st.button("■ 여기를 **분석 끝**으로", **WIDE):
-            s0, e0 = st.session_state["span_slider"]
-            st.session_state["span_slider"] = (min(s0, max(0, cur - 10)), cur)
-            reset_results()
-            st.rerun()
-    with sb[2]:
-        if st.button("🔎 움직임 자동 감지", **WIDE,
-                     help="정지 상태가 끝나는 지점을 찾아 구간을 제안합니다."):
-            with st.spinner("영상을 훑어 정지 구간을 찾는 중…"):
-                st.session_state["span_slider"] = T.detect_motion_span(video_path)
-            reset_results()
-            st.rerun()
-
 # ── 선택된 구간 ──────────────────────────────────────────
-f_start, f_end = st.slider("분석 구간 (프레임)", 0, last_frame, key="span_slider",
-                           help="양쪽 손잡이를 끌어 직접 조정할 수도 있습니다.")
+f_start, f_end = st.slider("분석 구간 (프레임) — 양쪽 손잡이를 끌어 조정", 0, last_frame,
+                           key="span_slider")
 dur = (f_end - f_start + 1) / fps
 st.caption(f"선택 구간: **{f_start} ~ {f_end}** 프레임 · "
            f"{f_start / fps:.2f}s ~ {f_end / fps:.2f}s · 길이 {dur:.2f}초")
@@ -338,6 +363,11 @@ if first_frame is None:
     st.error("시작 프레임을 읽을 수 없습니다. 다른 구간을 선택하세요.")
     st.stop()
 
+pv_main, pv_side = st.columns([2, 1])
+with pv_main:
+    if cur_img is not None:
+        st.image(preview_pil(cur_img, 720),
+                 caption=f"현재 위치 — {cur} 프레임 · {cur / fps:.2f}s", **WIDE)
 with pv_side:
     st.caption("선택된 구간")
     st.image(preview_pil(first_frame, 360),

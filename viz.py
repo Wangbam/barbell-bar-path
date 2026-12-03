@@ -398,3 +398,101 @@ def player_html(video_bytes: bytes, fps: float, theme: str = "light",
 </script>
 """
     return html, dh + 145
+
+
+# ----------------------------------------------------------------------------
+# 반복(세트) 분석 그래프
+# ----------------------------------------------------------------------------
+_RAMP = {  # 회차는 순서가 있는 값이므로 한 가지 색의 밝기 단계로 표현한다
+    "light": ("#bcd8f6", "#143e72"),
+    "dark":  ("#1c4a86", "#a9cdf4"),
+}
+
+
+def _lerp_hex(c1: str, c2: str, t: float) -> str:
+    a = [int(c1.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)]
+    b = [int(c2.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)]
+    return "#%02x%02x%02x" % tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def ramp_colors(n: int, theme: str = "light") -> list[str]:
+    lo, hi = _RAMP[theme]
+    if n <= 1:
+        return [hi]
+    return [_lerp_hex(lo, hi, i / (n - 1)) for i in range(n)]
+
+
+def fig_rep_velocity(tbl: pd.DataFrame, theme: str = "light") -> go.Figure:
+    """회차별 평균 구심성 속도. 1회차 대비 -20% 선을 기준으로 함께 그린다."""
+    c = PALETTE[theme]
+    reps = tbl["회차"].to_numpy()
+    v = tbl["평균 구심성 속도(m/s)"].to_numpy()
+    loss = tbl["속도 손실(%)"].to_numpy()
+    colors = ramp_colors(len(reps), theme)
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=reps, y=v, marker=dict(color=colors, line=dict(color=c["surface"], width=2)),
+        text=[f"{val:.2f}" for val in v], textposition="outside",
+        textfont=dict(color=c["text"], size=11),
+        customdata=loss,
+        hovertemplate="%{x}회차<br>평균 구심성 속도 %{y:.3f} m/s"
+                      "<br>1회차 대비 %{customdata:.1f}% 손실<extra></extra>",
+    ))
+    if len(v):
+        fig.add_hline(y=float(v[0]) * 0.8, line=dict(color=c["s2"], width=2, dash="dash"),
+                      annotation_text="1회차 대비 −20%",
+                      annotation_font=dict(color=c["s2"], size=11),
+                      annotation_position="right")
+    lay = _base_layout(c, "회차별 평균 구심성 속도", 400)
+    lay["xaxis"].update(title="회차", dtick=1)
+    lay["yaxis"].update(title="평균 구심성 속도 (m/s)", rangemode="tozero")
+    lay["margin"]["r"] = 110
+    fig.update_layout(**lay)
+    return fig
+
+
+def fig_rep_rom(tbl: pd.DataFrame, theme: str = "light") -> go.Figure:
+    """회차별 가동범위. 뒤로 갈수록 얕아지는지 한눈에 본다."""
+    c = PALETTE[theme]
+    reps = tbl["회차"].to_numpy()
+    rom = tbl["가동범위(cm)"].to_numpy()
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=reps, y=rom, marker=dict(color=ramp_colors(len(reps), theme),
+                                   line=dict(color=c["surface"], width=2)),
+        text=[f"{val:.0f}" for val in rom], textposition="outside",
+        textfont=dict(color=c["text"], size=11),
+        hovertemplate="%{x}회차<br>가동범위 %{y:.1f} cm<extra></extra>",
+    ))
+    lay = _base_layout(c, "회차별 가동범위", 360)
+    lay["xaxis"].update(title="회차", dtick=1)
+    lay["yaxis"].update(title="가동범위 (cm)", rangemode="tozero")
+    fig.update_layout(**lay)
+    return fig
+
+
+def fig_rep_paths(df: pd.DataFrame, reps: list[dict], theme: str = "light") -> go.Figure:
+    """회차별 바 궤적을 겹쳐 그린다. 색이 진할수록 뒤 회차."""
+    c = PALETTE[theme]
+    colors = ramp_colors(len(reps), theme)
+    fig = go.Figure()
+    for k, (r, col) in enumerate(zip(reps, colors), start=1):
+        seg = df.iloc[r["start"]:r["end"] + 1]
+        x = (seg["x_m"].to_numpy() - seg["x_m"].to_numpy()[0]) * 100
+        y = (seg["y_m"].to_numpy() - seg["y_m"].to_numpy()[0]) * 100
+        fig.add_trace(go.Scatter(
+            x=x, y=y, mode="lines", name=f"{k}회차",
+            line=dict(color=col, width=2),
+            hovertemplate=f"{k}회차<br>수평 %{{x:.1f}} cm<br>높이 %{{y:.1f}} cm<extra></extra>",
+        ))
+    lay = _base_layout(c, "회차별 바 궤적 (각 회차 시작점을 원점으로)", 520)
+    lay["xaxis"].update(title="수평 변위 (cm)", scaleanchor="y", scaleratio=1)
+    lay["yaxis"].update(title="상승 높이 (cm)")
+    lay["showlegend"] = True
+    lay["legend"] = dict(font=dict(color=c["text2"], size=11),
+                         bgcolor="rgba(0,0,0,0)", orientation="v",
+                         x=1.02, y=1, xanchor="left")
+    lay["margin"]["r"] = 90
+    fig.update_layout(**lay)
+    return fig

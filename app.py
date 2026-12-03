@@ -174,6 +174,19 @@ facing = st.sidebar.radio("수행자가 바라보는 방향", ["왼쪽", "오른
                           help="화면에서 수행자의 정면이 향하는 쪽. 몸쪽/앞쪽 부호를 정합니다.")
 smooth_win = st.sidebar.slider("스무딩 강도 (프레임)", 5, 31, 9, 2)
 
+st.sidebar.markdown("**⑤ 종목**")
+lift_name = st.sidebar.selectbox(
+    "분석할 종목", list(A.LIFT_PRESETS.keys()),
+    help="역도(인상·용상)는 국면과 바패스 유형을 분석합니다. "
+         "스쿼트·데드리프트·프레스·벤치프레스는 세트를 반복별로 나누어 "
+         "속도 기반 훈련(VBT) 지표를 냅니다.")
+lift_cfg = A.LIFT_PRESETS[lift_name]
+lift_mode = lift_cfg["mode"]
+if lift_mode == "reps":
+    st.sidebar.caption("세트 전체를 한 영상에 담아 업로드하세요. 반복을 자동으로 나눕니다.")
+elif lift_mode == "clean_jerk":
+    st.sidebar.caption("클린과 저크를 각각 나누어 분석합니다.")
+
 # ----------------------------------------------------------------------------
 # 1단계 — 분석 구간
 # ----------------------------------------------------------------------------
@@ -316,34 +329,82 @@ else:
             cv2.rectangle(prev, (bx, by), (bx + bw, by + bh), (52, 104, 235), 2)
             st.image(bgr2pil(prev), **WIDE)
 
-    # 박스 안에서 원형(플레이트) 자동 보정
+    # 박스 안에서 원판 자동 맞춤 + 수동 재지정
     if bbox is not None:
         plate_fit = None
-        if st.checkbox("원판 자동 맞춤 (지름 측정 정확도 ↑ · 사선 보정 근거)", value=True,
-                       help="원판 테두리를 타원으로 정밀하게 재어 박스를 맞춥니다. "
-                            "이때 얻는 가로/세로 비가 사선 촬영 보정에 쓰입니다."):
+        auto_on = st.checkbox("원판 자동 맞춤 (지름 측정 정확도 ↑ · 사선 보정 근거)", value=True,
+                              help="원판 테두리를 정밀하게 재어 박스를 맞춥니다. "
+                                   "이때 얻는 가로/세로 비가 사선 촬영 보정에 쓰입니다. "
+                                   "결과가 마음에 들지 않으면 아래에서 직접 고칠 수 있습니다.")
+        if auto_on:
             plate_fit = cached_plate_fit(video_path, int(f_start), tuple(int(v) for v in bbox))
             if plate_fit is not None:
                 bbox = plate_fit["bbox"]
+
+        # ── 수동 재지정 ──────────────────────────────────────
+        auto_box = tuple(int(v) for v in bbox)
+        if st.session_state.get("plate_sig") != auto_box:
+            st.session_state["plate_sig"] = auto_box
+            st.session_state["man_cx"] = auto_box[0] + auto_box[2] // 2
+            st.session_state["man_cy"] = auto_box[1] + auto_box[3] // 2
+            st.session_state["man_w"] = max(6, auto_box[2])
+            st.session_state["man_h"] = max(6, auto_box[3])
+
+        with st.expander("✏️ 플레이트 위치·크기 직접 고치기"):
+            st.caption("자동 맞춤이 어긋났을 때 숫자로 바로잡습니다. "
+                       "아래 확대 그림을 보면서 맞추세요.")
+            mc1, mc2, mc3, mc4 = st.columns(4)
+            with mc1:
+                st.number_input("중심 X (px)", 0, max(1, info.width), step=1, key="man_cx")
+            with mc2:
+                st.number_input("중심 Y (px)", 0, max(1, info.height), step=1, key="man_cy")
+            with mc3:
+                st.number_input("가로 지름 (px)", 6, max(10, info.width), step=1, key="man_w")
+            with mc4:
+                st.number_input("세로 지름 (px)", 6, max(10, info.height), step=1, key="man_h")
+            rb1, rb2 = st.columns([1, 2])
+            with rb1:
+                if st.button("↺ 자동값으로 되돌리기"):
+                    st.session_state.pop("plate_sig", None)
+                    st.rerun()
+            with rb2:
+                if mode.startswith("이미지") and st.button("✎ 박스 다시 그리기"):
+                    st.session_state.pop("drag_bbox", None)
+                    st.session_state.pop("plate_sig", None)
+                    reset_results()
+                    st.rerun()
+
+        mw = int(st.session_state["man_w"])
+        mh = int(st.session_state["man_h"])
+        bbox = (int(st.session_state["man_cx"]) - mw // 2,
+                int(st.session_state["man_cy"]) - mh // 2, mw, mh)
+        manual_edit = tuple(int(v) for v in bbox) != auto_box
+
         px, py, pw, phh = bbox
         prev = first_frame.copy()
         cv2.rectangle(prev, (px, py), (px + pw, py + phh), (52, 104, 235), 2)
-        cv2.circle(prev, (px + pw // 2, py + phh // 2), 3, (52, 104, 235), -1)
+        cv2.ellipse(prev, (px + pw // 2, py + phh // 2), (max(1, pw // 2), max(1, phh // 2)),
+                    0, 0, 360, (235, 104, 52), 2)
+        cv2.drawMarker(prev, (px + pw // 2, py + phh // 2), (52, 104, 235),
+                       cv2.MARKER_CROSS, 14, 2)
         pc1, pc2 = st.columns([2, 1])
         with pc1:
             st.image(bgr2pil(prev[max(0, py - 80):py + phh + 80,
                                   max(0, px - 80):px + pw + 80]),
-                     caption="지정된 영역 확대", width=360)
+                     caption="지정된 영역 확대 — 주황 타원이 원판에 맞아야 합니다", width=360)
         with pc2:
-            st.metric("박스 크기", f"{pw} × {phh} px")
-            if plate_fit is not None:
+            st.metric("원판 크기", f"{pw} × {phh} px")
+            if manual_edit:
+                st.caption("✏️ **직접 고친 값**을 사용합니다.")
+            if plate_fit is not None and not manual_edit:
                 st.caption(f"원판 가로/세로 비 **{plate_fit['ratio']:.3f}** → "
                            f"추정 촬영 각도 약 **{plate_fit['angle_deg']:.0f}°**")
-                st.caption(f"지름 {roller_cm} cm 기준 → 약 "
-                           f"{plate_fit['h_px'] / (roller_cm/100):.0f} px/m (수직축)")
-            else:
-                st.caption(f"지름 {roller_cm} cm 기준 → 약 {pw / (roller_cm/100):.0f} px/m")
-                st.caption("원판 테두리를 찾지 못했습니다. 박스를 원판에 더 맞게 그려 주세요.")
+            elif plate_fit is None and auto_on:
+                st.caption("원판 테두리를 찾지 못했습니다. 박스를 더 맞게 그리거나 "
+                           "위에서 직접 고쳐 주세요.")
+            ratio_now = pw / max(1, phh)
+            st.caption(f"현재 비 {ratio_now:.3f} · 지름 {roller_cm} cm 기준 → "
+                       f"약 {phh / (roller_cm/100):.0f} px/m (수직축)")
 
     # YOLO 후보 제안
     if "YOLO" in method:
@@ -432,8 +493,18 @@ if run:
         path_info = A.classify_bar_path(df, phases)
         summary = A.summarize(df, phases, path_info, fps)
 
+        reps, rep_tbl, rep_sum, cj = [], None, {}, None
+        if lift_mode == "reps":
+            reps = A.segment_concentric(df, min_rom=lift_cfg["min_rom"])
+            rep_tbl = A.analyze_reps(df, reps)
+            rep_sum = A.summarize_rep_set(reps)
+        elif lift_mode == "clean_jerk":
+            cj = A.split_clean_jerk(df, min_rom=lift_cfg["min_rom"])
+
         st.session_state.update(rows=rows, df=df, phases=phases,
-                                path_info=path_info, summary=summary, calib=calib)
+                                path_info=path_info, summary=summary, calib=calib,
+                                lift_name=lift_name, lift_mode=lift_mode,
+                                reps=reps, rep_tbl=rep_tbl, rep_sum=rep_sum, cj=cj)
         bar.empty()
     except Exception as e:  # noqa: BLE001
         bar.empty()
@@ -450,6 +521,12 @@ if "df" in st.session_state:
     summary = st.session_state["summary"]
     calib = st.session_state["calib"]
     th = theme_name()
+    lift_mode = st.session_state.get("lift_mode", "single")
+    lift_name = st.session_state.get("lift_name", "")
+    reps = st.session_state.get("reps") or []
+    rep_tbl = st.session_state.get("rep_tbl")
+    rep_sum = st.session_state.get("rep_sum") or {}
+    cj = st.session_state.get("cj")
 
     st.divider()
     st.subheader("4단계 · 결과")
@@ -469,11 +546,32 @@ if "df" in st.session_state:
     else:
         st.caption(f"보정 근거: {calib.source} → {calib.px_per_m:.1f} px/m")
 
+    if lift_name:
+        st.caption(f"종목: **{lift_name}**")
+
     m = st.columns(4)
-    m[0].metric("최대 높이", f"{summary['최대 높이(상승량, m)']*100:.1f} cm")
-    m[1].metric("최대 수직속도", f"{summary['최대 수직속도(m/s)']:.2f} m/s")
-    m[2].metric("수평 변위 폭", f"{summary['수평 변위 폭(loop width, m)']*100:.1f} cm")
-    m[3].metric("바패스 유형", summary["바패스 유형"])
+    if lift_mode == "reps" and rep_sum:
+        m[0].metric("반복 횟수", f"{rep_sum['반복 횟수']}회")
+        m[1].metric("1회차 평균 속도", f"{rep_sum['1회차 평균 구심성 속도(m/s)']:.2f} m/s")
+        m[2].metric("최대 속도 손실", f"{rep_sum['최대 속도 손실(%)']:.0f} %")
+        m[3].metric("가동범위 평균", f"{rep_sum['가동범위 평균(cm)']:.0f} cm")
+    elif lift_mode == "clean_jerk" and cj and cj.get("ok"):
+        m[0].metric("클린 상승", f"{cj['clean']['rom']*100:.1f} cm")
+        m[1].metric("클린 최대속도", f"{cj['clean']['v_peak']:.2f} m/s")
+        m[2].metric("저크 상승", f"{cj['jerk']['rom']*100:.1f} cm")
+        m[3].metric("저크 최대속도", f"{cj['jerk']['v_peak']:.2f} m/s")
+    else:
+        m[0].metric("최대 높이", f"{summary['최대 높이(상승량, m)']*100:.1f} cm")
+        m[1].metric("최대 수직속도", f"{summary['최대 수직속도(m/s)']:.2f} m/s")
+        m[2].metric("수평 변위 폭", f"{summary['수평 변위 폭(loop width, m)']*100:.1f} cm")
+        m[3].metric("바패스 유형", summary["바패스 유형"])
+
+    if lift_mode == "reps" and not reps:
+        st.warning("반복 구간을 찾지 못했습니다. 분석 구간에 세트 전체가 들어 있는지, "
+                   "그리고 종목 선택이 맞는지 확인하세요.")
+    if lift_mode == "clean_jerk" and cj and not cj.get("ok"):
+        st.warning(f"클린과 저크를 나누지 못했습니다 — {cj.get('reason','')} "
+                   "단일 리프트로 보고 아래 결과를 읽으세요.")
 
     g1, g2 = st.columns([1, 1])
     with g1:
@@ -484,9 +582,44 @@ if "df" in st.session_state:
 
     st.plotly_chart(V.fig_horizontal(df, phases, th), **WIDE)
 
+    # ── 반복(세트) 분석 ──────────────────────────────────
+    if lift_mode == "reps" and reps:
+        st.markdown("### 반복별 분석 (VBT)")
+        st.dataframe(rep_tbl, hide_index=True, **WIDE)
+        rc1, rc2 = st.columns([1, 1])
+        with rc1:
+            st.plotly_chart(V.fig_rep_velocity(rep_tbl, th), **WIDE)
+        with rc2:
+            st.plotly_chart(V.fig_rep_rom(rep_tbl, th), **WIDE)
+        st.plotly_chart(V.fig_rep_paths(df, reps, th), **WIDE)
+
+    # ── 용상: 클린 / 저크 ────────────────────────────────
+    if lift_mode == "clean_jerk" and cj and cj.get("ok"):
+        st.markdown("### 클린 / 저크 구간별 지표")
+        rowsd = []
+        for key, label in (("clean", "클린"), ("jerk", "저크")):
+            r = cj[key]
+            rowsd.append({"구간": label,
+                          "시작(s)": round(r["t_start"], 2),
+                          "소요(s)": round(r["duration"], 2),
+                          "상승량(cm)": round(r["rom"] * 100, 1),
+                          "평균 구심성 속도(m/s)": round(r["v_mean"], 3),
+                          "최대 속도(m/s)": round(r["v_peak"], 3)})
+        st.dataframe(pd.DataFrame(rowsd), hide_index=True, **WIDE)
+        if cj.get("dip"):
+            st.caption(f"저크 직전 **딥 깊이 {cj['dip']['depth']*100:.1f} cm**. "
+                       "딥이 너무 깊으면 드라이브로 전환하는 데 시간이 걸리고, "
+                       "너무 얕으면 다리의 신전력을 충분히 쓰지 못합니다.")
+        st.plotly_chart(V.fig_rep_paths(df, [cj["clean"], cj["jerk"]], th), **WIDE)
+        st.caption("위 그래프의 1회차 = 클린, 2회차 = 저크입니다.")
+
     st.markdown("### 자동 해석")
-    for line in A.interpret(summary, path_info, phases, df):
-        st.markdown("- " + line)
+    if lift_mode == "reps" and reps:
+        for line in A.interpret_rep_set(rep_sum, reps):
+            st.markdown("- " + line)
+    else:
+        for line in A.interpret(summary, path_info, phases, df):
+            st.markdown("- " + line)
 
     with st.expander("전체 지표 표 (그래프의 표 뷰)"):
         tbl = pd.DataFrame({"지표": list(summary.keys()),
@@ -510,6 +643,10 @@ if "df" in st.session_state:
         st.download_button("지표 요약 CSV 내려받기",
                            pd.DataFrame([summary]).to_csv(index=False).encode("utf-8-sig"),
                            "bar_path_summary.csv", "text/csv")
+        if rep_tbl is not None and not rep_tbl.empty:
+            st.download_button("반복별 지표 CSV 내려받기",
+                               rep_tbl.to_csv(index=False).encode("utf-8-sig"),
+                               "bar_path_reps.csv", "text/csv")
         size_opt = st.selectbox("분석 영상 해상도",
                                 ["원본 그대로 (권장)", "가로 960px로 축소", "가로 720px로 축소"],
                                 help="원본 유지가 기본입니다. 영상이 너무 커서 느리면 축소하세요.")

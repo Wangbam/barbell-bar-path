@@ -311,3 +311,171 @@ def interpret(summary: dict, path_info: dict, phases: dict, df: pd.DataFrame) ->
     msgs.append("_참고: 폼롤러 등 가벼운 도구로 대체한 경우 관성이 작아 수평 흔들림이 크게 나타납니다. "
               "그때는 절대값보다 궤적의 '모양'과 국면 구분에 초점을 두고 해석하세요._")
     return msgs
+
+
+# ----------------------------------------------------------------------------
+# 종목별 분석 — 반복 분할과 VBT 지표
+# ----------------------------------------------------------------------------
+LIFT_PRESETS: dict[str, dict] = {
+    "인상 (스내치)":          {"mode": "single",     "min_rom": 0.40},
+    "용상 (클린 앤드 저크)":   {"mode": "clean_jerk", "min_rom": 0.25},
+    "스쿼트":                {"mode": "reps",       "min_rom": 0.25},
+    "데드리프트":             {"mode": "reps",       "min_rom": 0.25},
+    "밀리터리 프레스":         {"mode": "reps",       "min_rom": 0.25},
+    "벤치프레스":             {"mode": "reps",       "min_rom": 0.12},
+    "기타 (단일 리프트)":      {"mode": "single",     "min_rom": 0.15},
+}
+
+WEIGHTLIFTING_MODES = ("single", "clean_jerk")
+
+
+def segment_concentric(df: pd.DataFrame, min_rom: float = 0.2,
+                       v_thresh: float = 0.12, gap_s: float = 0.12) -> list[dict]:
+    """
+    수직 속도에서 구심성(들어 올리는) 구간을 잘라낸다.
+
+    속도가 임계값을 넘는 구간을 찾고, 짧은 끊김은 하나로 잇는다.
+    그런 다음 속도가 0을 지나는 지점까지 양쪽으로 넓혀 실제 가동범위 전체를 담는다.
+    상승량이 min_rom 보다 작은 구간은 반동·자세 고치기 등으로 보고 버린다.
+    """
+    if df.empty:
+        return []
+    vy = df["vy"].to_numpy()
+    y = df["y_m"].to_numpy()
+    t = df["t"].to_numpy()
+    n = len(df)
+    dt = float(np.median(np.diff(t))) if n > 2 else 1 / 60.0
+    gap_frames = max(1, int(round(gap_s / max(dt, 1e-6))))
+
+    up = vy > v_thresh
+    runs: list[list[int]] = []
+    i = 0
+    while i < n:
+        if up[i]:
+            j = i
+            while j + 1 < n and up[j + 1]:
+                j += 1
+            if runs and i - runs[-1][1] <= gap_frames:
+                runs[-1][1] = j                 # 짧은 끊김은 이어 붙인다
+            else:
+                runs.append([i, j])
+            i = j + 1
+        else:
+            i += 1
+
+    out: list[dict] = []
+    for a, b in runs:
+        # 속도가 0을 지나는 지점까지 넓혀 가동범위 전체를 담는다
+        s = a
+        while s > 0 and vy[s - 1] > 0:
+            s -= 1
+        e = b
+        while e < n - 1 and vy[e + 1] > 0:
+            e += 1
+        rom = float(y[e] - y[s])
+        if rom < min_rom or e <= s:
+            continue
+        seg = vy[s:e + 1]
+        out.append({
+            "start": int(s), "end": int(e),
+            "t_start": float(t[s]), "t_end": float(t[e]),
+            "duration": float(t[e] - t[s]),
+            "rom": rom,
+            "v_mean": float(np.mean(seg)),       # 평균 구심성 속도 (VBT 표준 지표)
+            "v_peak": float(np.max(seg)),
+            "y_start": float(y[s]), "y_top": float(y[e]),
+        })
+    return out
+
+
+def analyze_reps(df: pd.DataFrame, reps: list[dict]) -> pd.DataFrame:
+    """반복별 지표 표를 만든다. 속도 손실률은 1회차 대비로 계산한다."""
+    if not reps:
+        return pd.DataFrame()
+    x = df["x_m"].to_numpy()
+    v1 = reps[0]["v_mean"] or 1e-9
+    recs = []
+    for k, r in enumerate(reps, start=1):
+        seg_x = x[r["start"]:r["end"] + 1]
+        recs.append({
+            "회차": k,
+            "시작(s)": round(r["t_start"], 2),
+            "소요(s)": round(r["duration"], 2),
+            "가동범위(cm)": round(r["rom"] * 100, 1),
+            "평균 구심성 속도(m/s)": round(r["v_mean"], 3),
+            "최대 속도(m/s)": round(r["v_peak"], 3),
+            "수평 변위 폭(cm)": round(float(seg_x.max() - seg_x.min()) * 100, 1),
+            "속도 손실(%)": round((1 - r["v_mean"] / v1) * 100, 1),
+        })
+    return pd.DataFrame(recs)
+
+
+def split_clean_jerk(df: pd.DataFrame, min_rom: float = 0.25) -> dict:
+    """
+    용상 영상을 클린과 저크로 나눈다.
+
+    바닥에서 어깨까지(클린), 어깨에서 머리 위까지(저크) 두 번의 큰 상승이 나타난다.
+    상승량이 큰 두 구간을 시간 순서대로 집어 클린·저크로 본다.
+    저크 직전의 하강(딥) 깊이도 함께 잰다.
+    """
+    segs = segment_concentric(df, min_rom=min_rom)
+    if len(segs) < 2:
+        return {"ok": False, "segments": segs,
+                "reason": "큰 상승 구간을 두 개 찾지 못했습니다."}
+
+    top2 = sorted(segs, key=lambda r: r["rom"], reverse=True)[:2]
+    clean, jerk = sorted(top2, key=lambda r: r["start"])
+
+    # 저크 직전 딥: 클린 최고점 이후 저크 시작 전까지의 최저점
+    y = df["y_m"].to_numpy()
+    lo, hi = clean["end"], jerk["start"]
+    dip = None
+    if hi > lo + 1:
+        k = int(np.argmin(y[lo:hi + 1])) + lo
+        dip = {"index": k, "depth": float(y[lo] - y[k])}
+
+    return {"ok": True, "clean": clean, "jerk": jerk, "dip": dip, "segments": segs}
+
+
+def summarize_rep_set(reps: list[dict]) -> dict:
+    """세트 전체 요약 (VBT)."""
+    if not reps:
+        return {}
+    v = np.array([r["v_mean"] for r in reps])
+    rom = np.array([r["rom"] for r in reps])
+    return {
+        "반복 횟수": len(reps),
+        "1회차 평균 구심성 속도(m/s)": round(float(v[0]), 3),
+        "마지막 회차 평균 구심성 속도(m/s)": round(float(v[-1]), 3),
+        "세트 평균 속도(m/s)": round(float(v.mean()), 3),
+        "최대 속도 손실(%)": round(float((1 - v.min() / v[0]) * 100), 1),
+        "가동범위 평균(cm)": round(float(rom.mean() * 100), 1),
+        "가동범위 변동(cm)": round(float(rom.std() * 100), 1),
+    }
+
+
+def interpret_rep_set(summary: dict, reps: list[dict]) -> list[str]:
+    """세트 단위 자동 해석."""
+    if not summary or not reps:
+        return []
+    msgs = [f"**{summary['반복 횟수']}회**를 검출했습니다. "
+            f"1회차 {summary['1회차 평균 구심성 속도(m/s)']:.2f} m/s → "
+            f"마지막 {summary['마지막 회차 평균 구심성 속도(m/s)']:.2f} m/s"]
+    loss = summary["최대 속도 손실(%)"]
+    if loss >= 30:
+        msgs.append(f"속도 손실이 **{loss:.0f}%** 입니다. 일반적으로 30%를 넘으면 "
+                    "피로가 크게 누적된 구간으로 보며, 근비대보다 피로 축적이 커집니다.")
+    elif loss >= 20:
+        msgs.append(f"속도 손실 **{loss:.0f}%** — 근비대 목적에서 흔히 쓰는 20~30% 범위입니다.")
+    elif loss >= 10:
+        msgs.append(f"속도 손실 **{loss:.0f}%** — 근력·파워 목적의 저피로 구간입니다.")
+    else:
+        msgs.append(f"속도 손실이 **{loss:.0f}%** 로 작습니다. 여유가 남은 세트입니다.")
+
+    var = summary["가동범위 변동(cm)"]
+    if var > 5:
+        msgs.append(f"회차별 가동범위 편차가 **{var:.1f} cm** 입니다. "
+                    "뒤로 갈수록 깊이가 얕아지지 않았는지 확인해 보세요.")
+    msgs.append("_평균 구심성 속도는 속도 기반 훈련(VBT)에서 부하·피로를 가늠하는 표준 지표입니다. "
+                "절대값은 종목·개인차가 크므로 같은 사람의 세트 간 비교에 쓰는 것이 적절합니다._")
+    return msgs

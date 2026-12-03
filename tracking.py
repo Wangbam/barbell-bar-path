@@ -140,8 +140,15 @@ def track_roi(
     yolo_helper: Optional["YoloHelper"] = None,
     yolo_every: int = 10,
     progress: Optional[Callable[[float, str], None]] = None,
+    refine_plate: bool = True,
 ) -> list[dict]:
-    """bbox=(x, y, w, h) 를 시작점으로 전 프레임 추적. 프레임별 결과 리스트 반환."""
+    """
+    bbox=(x, y, w, h) 를 시작점으로 전 프레임 추적. 프레임별 결과 리스트 반환.
+
+    refine_plate=True 이면 트래커가 준 박스 안에서 매 프레임 원판 테두리를 다시 찾아
+    중심을 소수점 단위로 보정한다. 트래커 박스는 수 픽셀씩 흔들리지만 원판 테두리는
+    흔들리지 않으므로, 궤적의 떨림이 크게 줄어든다.
+    """
     cap = cv2.VideoCapture(path)
     cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_frame))
     ok, frame = cap.read()
@@ -196,12 +203,29 @@ def track_roi(
                 tracker.init(frame, tuple(int(v) for v in box))
 
         bx, by, bw, bh = [int(v) for v in box]
+        cx_f, cy_f = bx + bw / 2.0, by + bh / 2.0
+        w_f, h_f = float(bw), float(bh)
+
+        # 박스 안에서 원판 테두리를 다시 찾아 중심을 정밀하게 잡는다
+        if refine_plate:
+            fit = fit_plate_ellipse(frame, (bx, by, bw, bh))
+            if fit is not None:
+                fx, fy, fw, fh = fit["bbox"]
+                ncx, ncy = fx + fw / 2.0, fy + fh / 2.0
+                moved = np.hypot(ncx - cx_f, ncy - cy_f)
+                size_ok = 0.6 <= fit["h_px"] / max(1.0, float(bh)) <= 1.6
+                if moved <= max(bw, bh) * 0.45 and size_ok:
+                    cx_f, cy_f = ncx, ncy
+                    w_f, h_f = fit["w_px"], fit["h_px"]
+                    if method == "tracker":
+                        method = "refined"
+
         rows.append({
             "frame": idx,
-            "x_px": bx + bw / 2.0,
-            "y_px": by + bh / 2.0,
-            "w_px": float(bw),
-            "h_px": float(bh),
+            "x_px": cx_f,
+            "y_px": cy_f,
+            "w_px": w_f,
+            "h_px": h_f,
             "method": method,
         })
         last_box = (bx, by, bw, bh)
@@ -228,21 +252,54 @@ COLOR_PRESETS = {
 }
 
 
-def detect_color_mask(frame, lower, upper, min_area=80):
+def detect_color_mask(frame, lower, upper, min_area=80,
+                      prev_box=None, max_jump=None):
+    """
+    색상 마스크에서 추적 대상을 고른다.
+
+    단순히 '가장 큰 덩어리'를 고르면, 같은 색 옷을 입은 사람이 지나가는 순간
+    추적이 그쪽으로 넘어간다. 그래서 이전 프레임 위치가 있으면
+    '가깝고 크기가 비슷한' 후보를 우선한다.
+    """
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array(lower, np.uint8), np.array(upper, np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best, best_area = None, 0.0
+
+    cands = []
     for c in cnts:
         a = cv2.contourArea(c)
-        if a >= min_area and a > best_area:
-            best, best_area = c, a
-    if best is None:
+        if a < min_area:
+            continue
+        cands.append((a, cv2.boundingRect(c)))
+    if not cands:
         return None, mask
-    x, y, w, h = cv2.boundingRect(best)
-    return (x, y, w, h), mask
+
+    if prev_box is None:
+        # 첫 프레임에는 비교 기준이 없으므로 가장 큰 덩어리를 쓴다
+        return max(cands, key=lambda t: t[0])[1], mask
+
+    px, py, pw, ph = prev_box
+    pcx, pcy = px + pw / 2.0, py + ph / 2.0
+    p_area = max(1.0, float(pw * ph))
+    limit = float(max_jump) if max_jump else max(pw, ph) * 3.0
+
+    best, best_cost = None, None
+    for a, (x, y, w, h) in cands:
+        d = float(np.hypot(x + w / 2.0 - pcx, y + h / 2.0 - pcy))
+        if d > limit:                       # 한 프레임에 이만큼 튀지는 않는다
+            continue
+        size_ratio = (w * h) / p_area
+        size_pen = abs(np.log(max(size_ratio, 1e-3)))   # 크기가 비슷할수록 유리
+        cost = d / limit + 0.8 * size_pen
+        if best_cost is None or cost < best_cost:
+            best, best_cost = (x, y, w, h), cost
+
+    if best is None:
+        # 제한 안에 후보가 없으면 가장 큰 덩어리로 되돌아간다(재획득)
+        return max(cands, key=lambda t: t[0])[1], mask
+    return best, mask
 
 
 def track_color(
@@ -267,7 +324,7 @@ def track_color(
             break
         if end_frame is not None and idx > end_frame:
             break
-        box, _ = detect_color_mask(frame, lower, upper, min_area)
+        box, _ = detect_color_mask(frame, lower, upper, min_area, prev_box=last)
         method = "color"
         if box is None:
             if last is None:

@@ -108,11 +108,20 @@ st.sidebar.caption("시상면 영상 기반 바벨 궤적 분석 · 플레이트
 
 uploaded = st.sidebar.file_uploader("① 분석할 영상 (mp4)", type=["mp4", "mov", "avi", "m4v"])
 
-if uploaded is None:
+DEMO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_lift.mp4")
+use_demo = False
+if os.path.exists(DEMO_PATH):
+    use_demo = st.sidebar.checkbox(
+        "영상 없이 데모로 체험하기", value=False,
+        help="합성 데모 영상(Type 1 궤적)으로 기능을 둘러볼 수 있습니다. "
+             "데모에서는 수행자가 오른쪽을 보고 있고 추적 대상 지름은 15cm입니다.")
+
+if uploaded is None and not use_demo:
     st.title("바벨 궤적 분석 실습")
     st.markdown(
         """
 좌측에서 **mp4 영상을 업로드하면** 분석이 시작됩니다.
+영상이 없다면 좌측의 **"영상 없이 데모로 체험하기"** 를 켜 보세요.
 
 **촬영 가이드 (수업 전 준비)**
 
@@ -131,13 +140,22 @@ if uploaded is None:
     )
     st.stop()
 
-# 영상 로드
-if st.session_state.get("video_name") != uploaded.name:
-    st.session_state["video_path"] = save_upload(uploaded)
-    st.session_state["video_name"] = uploaded.name
+# 영상 로드 (업로드가 데모보다 우선)
+if uploaded is not None:
+    new_name, new_path = uploaded.name, None
+else:
+    new_name, new_path = "__demo__", DEMO_PATH
+
+if st.session_state.get("video_name") != new_name:
+    st.session_state["video_path"] = new_path if new_path else save_upload(uploaded)
+    st.session_state["video_name"] = new_name
     st.session_state.pop("span_slider", None)
     st.session_state.pop("annotated", None)
     reset_results()
+
+demo_active = (uploaded is None and use_demo)
+if demo_active:
+    st.sidebar.success("데모 영상으로 실행 중입니다.")
 
 video_path = st.session_state["video_path"]
 info = T.probe_video(video_path)
@@ -156,10 +174,12 @@ tracker_name = st.sidebar.selectbox("추적 알고리즘", trackers,
                                     help="CSRT가 가장 정확합니다(opencv-contrib-python 필요).")
 
 st.sidebar.markdown("**④ 실측 보정**")
-roller_cm = st.sidebar.number_input("플레이트 지름 (cm)", 3.0, 80.0, 45.0, 0.5,
+roller_cm = st.sidebar.number_input("플레이트 지름 (cm)", 3.0, 80.0,
+                                    15.0 if demo_active else 45.0, 0.5,
                                     help="추적 박스의 크기와 비교하여 픽셀→미터로 환산합니다. "
                                          "표준 원판 45cm · 폼롤러로 대체할 때는 실측값(보통 14~15cm).")
-facing = st.sidebar.radio("수행자가 바라보는 방향", ["왼쪽", "오른쪽"], horizontal=True,
+facing = st.sidebar.radio("수행자가 바라보는 방향", ["왼쪽", "오른쪽"],
+                          index=1 if demo_active else 0, horizontal=True,
                           help="화면에서 수행자의 정면이 향하는 쪽. 몸쪽/앞쪽 부호를 정합니다.")
 smooth_win = st.sidebar.slider("스무딩 강도 (프레임)", 5, 31, 9, 2)
 

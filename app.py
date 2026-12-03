@@ -126,20 +126,24 @@ st.sidebar.caption("시상면 영상 기반 바벨 궤적 분석 · 플레이트
 
 uploaded = st.sidebar.file_uploader("① 분석할 영상 (mp4)", type=["mp4", "mov", "avi", "m4v"])
 
-DEMO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_lift.mp4")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# 실제 촬영한 샘플(폼롤러 인상)을 기본 데모로 쓰고, 없으면 합성 영상으로 대체한다.
+DEMO_PATH = next((os.path.join(_HERE, n) for n in ("sample_lift.mp4", "test_lift.mp4")
+                  if os.path.exists(os.path.join(_HERE, n))), "")
 use_demo = False
-if os.path.exists(DEMO_PATH):
+if DEMO_PATH:
     use_demo = st.sidebar.checkbox(
-        "영상 없이 데모로 체험하기", value=False,
-        help="합성 데모 영상(Type 1 궤적)으로 기능을 둘러볼 수 있습니다. "
-             "데모에서는 수행자가 오른쪽을 보고 있고 추적 대상 지름은 15cm입니다.")
+        "영상 없이 샘플 영상으로 체험하기", value=False,
+        help="실제로 촬영한 폼롤러 인상 영상으로 기능을 전부 둘러볼 수 있습니다. "
+             "수행자가 오른쪽을 보고 있고 폼롤러 지름은 15cm로 맞춰 둡니다.")
 
 if uploaded is None and not use_demo:
     st.title("바벨 궤적 분석 실습")
     st.markdown(
         """
 좌측에서 **mp4 영상을 업로드하면** 분석이 시작됩니다.
-영상이 없다면 좌측의 **"영상 없이 데모로 체험하기"** 를 켜 보세요.
+영상이 없다면 좌측의 **"영상 없이 샘플 영상으로 체험하기"** 를 켜 보세요.
+실제로 촬영한 폼롤러 인상 영상이 들어 있어 전 과정을 그대로 따라해 볼 수 있습니다.
 
 **촬영 가이드 (수업 전 준비)**
 
@@ -178,7 +182,7 @@ if st.session_state.get("video_name") != new_name:
 
 demo_active = (uploaded is None and use_demo)
 if demo_active:
-    st.sidebar.success("데모 영상으로 실행 중입니다.")
+    st.sidebar.success("샘플 영상(폼롤러 인상)으로 실행 중입니다.")
 
 video_path = st.session_state["video_path"]
 info = T.probe_video(video_path)

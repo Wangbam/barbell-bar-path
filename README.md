@@ -1,6 +1,8 @@
 # 🏋️ 바벨 궤적 분석 (Bar Path Analysis)
 
 **▶ 설치 없이 바로 사용: https://barbell-bar-path.streamlit.app**
+사이드바의 **"영상 없이 샘플 영상으로 체험하기"** 를 켜면, 실제로 촬영한 폼롤러 인상 영상으로
+업로드 없이 전 과정(구간 설정 → 원판 지정 → 추적 → 결과)을 그대로 따라해 볼 수 있습니다.
 
 역도 동작을 측면(시상면)에서 촬영한 영상에서 **플레이트(원판) 중심의 궤적을** 추적하고,
 역도 바 궤적 분석에서 실제로 쓰이는 지표를 그대로 산출하는 Streamlit 웹앱입니다.
@@ -235,7 +237,8 @@ make_test_video.py   합성 테스트 영상 생성기
 requirements.txt     의존 패키지
 run_windows.bat      Windows 실행 스크립트
 run_mac.command      macOS 실행 스크립트
-test_lift.mp4        데모용 합성 영상 (Type 1 궤적)
+sample_lift.mp4      체험용 샘플 영상 (실제 촬영한 폼롤러 인상)
+test_lift.mp4        selftest 용 합성 영상 (Type 1 궤적)
 ```
 
 

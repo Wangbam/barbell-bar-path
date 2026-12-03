@@ -254,7 +254,7 @@ def interpret(summary: dict, path_info: dict, phases: dict, df: pd.DataFrame) ->
     if rise > 0:
         ratio = loop / rise
         if ratio < 0.12:
-            msgs.append(f"수평 변위 폭이 상승 높이의 {ratio*100:.0f}% 로 **좁고 효율적인 궤적**입니다. 바가 몸에 가깝게 유지되었습니다.")
+            msgs.append(f"수평 변위 폭이 상승 높이의 {ratio*100:.0f}% 로 **좁고 효율적인 궤적입니다**. 바가 몸에 가깝게 유지되었습니다.")
         elif ratio < 0.22:
             msgs.append(f"수평 변위 폭이 상승 높이의 {ratio*100:.0f}% 입니다. 숙련자 기준(약 10~20%) 범위에 들어옵니다.")
         else:
@@ -266,7 +266,7 @@ def interpret(summary: dict, path_info: dict, phases: dict, df: pd.DataFrame) ->
     if catch_x < -0.005:
         msgs.append(f"캐치 지점이 시작선보다 {abs(catch_x)*100:.1f}cm 몸쪽(뒤)입니다. 지지면 안쪽에서 받는 안정적인 형태입니다.")
     elif catch_x > 0.02:
-        msgs.append(f"캐치 지점이 시작선보다 {catch_x*100:.1f}cm 앞쪽입니다. 앞으로 끌려가며 받는 패턴으로 **실패 위험이 큰 신호**입니다.")
+        msgs.append(f"캐치 지점이 시작선보다 {catch_x*100:.1f}cm 앞쪽입니다. 앞으로 끌려가며 받는 패턴으로 **실패 위험이 큰 신호입니다**.")
 
     v2 = summary.get("2차 풀 최대속도(m/s)")
     v1 = summary.get("1차 풀 최대속도(m/s)")

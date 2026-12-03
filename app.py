@@ -365,102 +365,83 @@ else:
     st.caption("측면 촬영이므로 플레이트는 **원으로** 보입니다. 그 원을 감싸도록 박스를 지정하세요. "
            "폼롤러로 대체한 경우에는 끝면의 원을 지정하면 됩니다.")
 
-    mode = st.radio("박스 지정 방법", ["이미지에서 드래그 (권장)", "슬라이더로 입력"],
-                    horizontal=True, key="roi_mode")
+    ORANGE_HEX, BLUE_HEX = "#eb6834", "#2a78d6"
 
-    if mode.startswith("이미지"):
-        disp_w = 640
-        scale = disp_w / first_frame.shape[1]
-        disp_h = int(first_frame.shape[0] * scale)
-        pil = bgr2pil(cv2.resize(first_frame, (disp_w, disp_h)))
+    # ── (1) 전체 화면에서 대략 지정 ─────────────────────────
+    st.markdown("**먼저, 전체 화면에서 플레이트를 감싸도록 드래그**")
+    disp_w = 640
+    scale = disp_w / first_frame.shape[1]
+    disp_h = int(first_frame.shape[0] * scale)
+    pil = bgr2pil(cv2.resize(first_frame, (disp_w, disp_h)))
 
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=[0, info.width], y=[0, info.height],
-                                 mode="markers", marker=dict(opacity=0), hoverinfo="skip"))
-        fig.add_layout_image(dict(source=pil, xref="x", yref="y", x=0, y=0,
-                                  sizex=info.width, sizey=info.height,
-                                  sizing="stretch", layer="below"))
-        fig.update_xaxes(range=[0, info.width], visible=False, constrain="domain")
-        fig.update_yaxes(range=[info.height, 0], visible=False,
-                         scaleanchor="x", scaleratio=1)
-        fig.update_layout(dragmode="select", height=disp_h + 40,
-                          margin=dict(l=0, r=0, t=0, b=0),
-                          paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                          showlegend=False,
-                          newselection=dict(line=dict(color="#eb6834", width=2)))
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=[0, info.width], y=[0, info.height],
+                             mode="markers", marker=dict(opacity=0), hoverinfo="skip"))
+    fig.add_layout_image(dict(source=pil, xref="x", yref="y", x=0, y=0,
+                              sizex=info.width, sizey=info.height,
+                              sizing="stretch", layer="below"))
+    fig.update_xaxes(range=[0, info.width], visible=False, constrain="domain")
+    fig.update_yaxes(range=[info.height, 0], visible=False,
+                     scaleanchor="x", scaleratio=1)
+    fig.update_layout(dragmode="select", height=disp_h + 40,
+                      margin=dict(l=0, r=0, t=0, b=0),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      showlegend=False,
+                      newselection=dict(line=dict(color=ORANGE_HEX, width=2)))
 
-        # 이미 지정된 박스는 '그림'으로만 겹쳐 둔다.
-        # 선택 영역으로 남겨 두면 그 위를 끌 때 새로 그려지지 않고 통째로 끌려간다.
-        _cur = st.session_state.get("drag_bbox")
-        if _cur:
-            cx0, cy0, cw0, ch0 = _cur
-            fig.add_shape(type="rect", x0=cx0, y0=cy0, x1=cx0 + cw0, y1=cy0 + ch0,
-                          line=dict(color="#eb6834", width=2),
-                          fillcolor="rgba(235,104,52,0.10)", layer="above")
+    # 지정된 박스는 '그림'으로만 겹쳐 둔다. 선택 영역으로 남기면 그 위를 끌 때
+    # 새로 그려지지 않고 통째로 끌려간다.
+    _cur = st.session_state.get("drag_bbox")
+    if _cur:
+        cx0, cy0, cw0, ch0 = _cur
+        fig.add_shape(type="rect", x0=cx0, y0=cy0, x1=cx0 + cw0, y1=cy0 + ch0,
+                      line=dict(color=ORANGE_HEX, width=2),
+                      fillcolor="rgba(235,104,52,0.10)", layer="above")
 
-        st.caption("이미지 위에서 **드래그하여** 플레이트를 감싸는 사각형을 그리세요. "
-                   "이미 그려진 박스 위에 다시 끌면 **새 박스로 바뀝니다.**")
+    nonce = st.session_state.get("roi_nonce", 0)
+    ev = st.plotly_chart(fig, key=f"roi_pick_{nonce}", on_select="rerun",
+                         selection_mode="box", **WIDE)
 
-        nonce = st.session_state.get("roi_nonce", 0)
-        ev = st.plotly_chart(fig, key=f"roi_pick_{nonce}", on_select="rerun",
-                             selection_mode="box", **WIDE)
-
+    sel = None
+    try:
+        boxes = ev.selection.get("box") if ev and ev.selection else None
+        if boxes:
+            b = boxes[-1]
+            xs, ys = sorted(b["x"]), sorted(b["y"])
+            sel = (int(xs[0]), int(ys[0]), int(xs[1] - xs[0]), int(ys[1] - ys[0]))
+    except Exception:
         sel = None
-        try:
-            boxes = ev.selection.get("box") if ev and ev.selection else None
-            if boxes:
-                b = boxes[-1]
-                xs, ys = sorted(b["x"]), sorted(b["y"])
-                sel = (int(xs[0]), int(ys[0]), int(xs[1] - xs[0]), int(ys[1] - ys[0]))
-        except Exception:
-            sel = None
 
-        if sel and sel[2] > 5 and sel[3] > 5 and sel != _cur:
-            # 새 박스를 받으면 차트를 새 key 로 다시 띄워 선택 영역을 비운다.
-            # 그래야 다음 드래그가 '이동'이 아니라 '새로 그리기'가 된다.
-            st.session_state["drag_bbox"] = sel
-            st.session_state["roi_nonce"] = nonce + 1
+    if sel and sel[2] > 5 and sel[3] > 5 and sel != _cur:
+        st.session_state["drag_bbox"] = sel
+        st.session_state["roi_nonce"] = nonce + 1
+        st.session_state.pop("plate_sig", None)
+        reset_results()
+        st.rerun()
+
+    bbox = st.session_state.get("drag_bbox")
+    if bbox is None:
+        st.info("이미지 위에서 플레이트를 감싸도록 드래그하세요. "
+                "이미 그려진 박스 위에 다시 끌면 새 박스로 바뀝니다.")
+    else:
+        if st.button("✎ 박스 지우고 다시 그리기"):
+            st.session_state.pop("drag_bbox", None)
             st.session_state.pop("plate_sig", None)
+            st.session_state["roi_nonce"] = nonce + 1
             reset_results()
             st.rerun()
 
-        bbox = st.session_state.get("drag_bbox")
-
-        if bbox is None:
-            st.info("아직 박스를 그리지 않았습니다. 잘 안 되면 위에서 '슬라이더로 입력'을 선택하세요.")
-        else:
-            if st.button("✎ 박스 지우고 다시 그리기"):
-                st.session_state.pop("drag_bbox", None)
-                st.session_state.pop("plate_sig", None)
-                st.session_state["roi_nonce"] = nonce + 1
-                reset_results()
-                st.rerun()
-    else:
-        c1, c2 = st.columns([1, 2])
-        with c1:
-            bx = st.slider("좌측 x", 0, max(1, info.width - 10), info.width // 3)
-            by = st.slider("상단 y", 0, max(1, info.height - 10), info.height // 3)
-            bw = st.slider("너비", 10, max(20, info.width // 2), 80)
-            bh = st.slider("높이", 10, max(20, info.height // 2), 80)
-            bbox = (bx, by, bw, bh)
-        with c2:
-            prev = first_frame.copy()
-            cv2.rectangle(prev, (bx, by), (bx + bw, by + bh), (52, 104, 235), 2)
-            st.image(bgr2pil(prev), **WIDE)
-
-    # 박스 안에서 원판 자동 맞춤 + 수동 재지정
+    # ── (2) 확대 화면에서 원 맞추기 ─────────────────────────
     if bbox is not None:
         plate_fit = None
         auto_on = st.checkbox("원판 자동 맞춤 (지름 측정 정확도 ↑ · 사선 보정 근거)", value=True,
-                              help="원판 테두리를 정밀하게 재어 박스를 맞춥니다. "
-                                   "이때 얻는 가로/세로 비가 사선 촬영 보정에 쓰입니다. "
-                                   "결과가 마음에 들지 않으면 아래에서 직접 고칠 수 있습니다.")
+                              help="원판 테두리를 정밀하게 재어 자동으로 맞춥니다. "
+                                   "결과가 어긋나면 아래 확대 화면에서 직접 드래그해 고치세요.")
         if auto_on:
             plate_fit = cached_plate_fit(video_path, int(f_start), tuple(int(v) for v in bbox))
             if plate_fit is not None:
                 bbox = plate_fit["bbox"]
 
-        # ── 가장자리 직접 조정 ────────────────────────────────
         auto_box = tuple(int(v) for v in bbox)
         if st.session_state.get("plate_sig") != auto_box:
             st.session_state["plate_sig"] = auto_box
@@ -469,70 +450,118 @@ else:
             st.session_state["edge_t"] = auto_box[1]
             st.session_state["edge_b"] = auto_box[1] + auto_box[3]
 
-        with st.expander("✏️ 원판 가장자리 직접 맞추기 (위·아래·좌·우)"):
-            st.caption("− / + 는 1픽셀씩 움직입니다. 아래 확대 그림의 "
-                       "**주황 타원**이 원판 테두리에 겹치도록 네 변을 맞추세요. "
-                       "가로/세로 비가 사선 촬영 보정에 그대로 쓰이므로 정확할수록 좋습니다.")
-            ec = st.columns(4)
-            with ec[0]:
-                st.number_input("⬅ 왼쪽 가장자리", 0, max(1, info.width - 1),
-                                step=1, key="edge_l")
-            with ec[1]:
-                st.number_input("오른쪽 가장자리 ➡", 1, max(2, info.width),
-                                step=1, key="edge_r")
-            with ec[2]:
-                st.number_input("⬆ 위쪽 가장자리", 0, max(1, info.height - 1),
-                                step=1, key="edge_t")
-            with ec[3]:
-                st.number_input("아래쪽 가장자리 ⬇", 1, max(2, info.height),
-                                step=1, key="edge_b")
-            if st.button("↺ 자동 맞춤값으로 되돌리기"):
-                st.session_state.pop("plate_sig", None)
-                st.rerun()
-
         el, er = int(st.session_state["edge_l"]), int(st.session_state["edge_r"])
         et, eb = int(st.session_state["edge_t"]), int(st.session_state["edge_b"])
-        clamped = False
         if er - el < 6:
-            er, clamped = el + 6, True
+            er = el + 6
         if eb - et < 6:
-            eb, clamped = et + 6, True
+            eb = et + 6
         bbox = (el, et, er - el, eb - et)
-        manual_edit = tuple(int(v) for v in bbox) != auto_box
-        if clamped:
-            st.caption("가장자리가 겹쳐 최소 크기(6 px)로 맞췄습니다.")
-
         px, py, pw, phh = bbox
-        prev = first_frame.copy()
-        # OpenCV 는 BGR 순서다. 주황 #eb6834 → (52,104,235), 파랑 #2a78d6 → (214,120,42)
-        ORANGE, BLUE = (52, 104, 235), (214, 120, 42)
-        mcx, mcy = px + pw // 2, py + phh // 2
-        cv2.rectangle(prev, (px, py), (px + pw, py + phh), BLUE, 1)
-        cv2.ellipse(prev, (mcx, mcy), (max(1, pw // 2), max(1, phh // 2)),
-                    0, 0, 360, ORANGE, 2)
-        cv2.drawMarker(prev, (mcx, mcy), BLUE, cv2.MARKER_CROSS, 14, 1)
-        # 네 가장자리 위치를 눈에 띄게 표시 (좌·우·위·아래 조정값과 대응)
-        for ex, ey in ((px, mcy), (px + pw, mcy), (mcx, py), (mcx, py + phh)):
-            cv2.circle(prev, (ex, ey), 4, ORANGE, -1)
-            cv2.circle(prev, (ex, ey), 5, (255, 255, 255), 1)
-        pc1, pc2 = st.columns([2, 1])
-        with pc1:
-            st.image(bgr2pil(prev[max(0, py - 80):py + phh + 80,
-                                  max(0, px - 80):px + pw + 80]),
-                     caption="확대 — 주황 타원과 네 점이 원판 테두리에 맞아야 합니다", width=380)
-        with pc2:
+        manual_edit = tuple(bbox) != auto_box
+
+        st.markdown("**그다음, 확대 화면에서 드래그해 원을 정확히 맞추기**")
+        st.caption("주황 원과 네 점이 원판 테두리에 겹치도록 **원판을 감싸게 드래그**하세요. "
+                   "확대 화면이라 한 번의 드래그로 정밀하게 맞출 수 있습니다. "
+                   "미세하게 어긋나면 아래 화살표 버튼으로 각 변을 1픽셀씩 움직이세요.")
+
+        zpad = int(max(pw, phh) * 0.75)
+        zx0, zy0 = max(0, px - zpad), max(0, py - zpad)
+        zx1 = min(info.width, px + pw + zpad)
+        zy1 = min(info.height, py + phh + zpad)
+        crop = first_frame[zy0:zy1, zx0:zx1]
+
+        zc1, zc2 = st.columns([3, 2])
+        with zc1:
+            if crop.size:
+                zw = 560
+                zh = max(1, int(round(crop.shape[0] * zw / crop.shape[1])))
+                zpil = bgr2pil(cv2.resize(crop, (zw, zh), interpolation=cv2.INTER_NEAREST))
+
+                zfig = go.Figure()
+                zfig.add_trace(go.Scatter(x=[zx0, zx1], y=[zy0, zy1], mode="markers",
+                                          marker=dict(opacity=0), hoverinfo="skip"))
+                zfig.add_layout_image(dict(source=zpil, xref="x", yref="y",
+                                           x=zx0, y=zy0, sizex=zx1 - zx0, sizey=zy1 - zy0,
+                                           sizing="stretch", layer="below"))
+                zfig.add_shape(type="rect", x0=px, y0=py, x1=px + pw, y1=py + phh,
+                               line=dict(color=BLUE_HEX, width=1), layer="above")
+                zfig.add_shape(type="circle", x0=px, y0=py, x1=px + pw, y1=py + phh,
+                               line=dict(color=ORANGE_HEX, width=3), layer="above")
+                zfig.add_trace(go.Scatter(
+                    x=[px, px + pw, px + pw / 2, px + pw / 2],
+                    y=[py + phh / 2, py + phh / 2, py, py + phh],
+                    mode="markers",
+                    marker=dict(color=ORANGE_HEX, size=13,
+                                line=dict(color="#ffffff", width=2)),
+                    hoverinfo="skip"))
+                zfig.update_xaxes(range=[zx0, zx1], visible=False, constrain="domain")
+                zfig.update_yaxes(range=[zy1, zy0], visible=False,
+                                  scaleanchor="x", scaleratio=1)
+                zfig.update_layout(dragmode="select", height=zh + 40,
+                                   margin=dict(l=0, r=0, t=0, b=0),
+                                   paper_bgcolor="rgba(0,0,0,0)",
+                                   plot_bgcolor="rgba(0,0,0,0)", showlegend=False,
+                                   newselection=dict(line=dict(color=ORANGE_HEX, width=2)))
+
+                znonce = st.session_state.get("zoom_nonce", 0)
+                zev = st.plotly_chart(zfig, key=f"plate_zoom_{znonce}",
+                                      on_select="rerun", selection_mode="box", **WIDE)
+                zsel = None
+                try:
+                    zb = zev.selection.get("box") if zev and zev.selection else None
+                    if zb:
+                        b = zb[-1]
+                        xs, ys = sorted(b["x"]), sorted(b["y"])
+                        zsel = (int(round(xs[0])), int(round(ys[0])),
+                                int(round(xs[1])), int(round(ys[1])))
+                except Exception:
+                    zsel = None
+
+                if zsel and zsel[2] - zsel[0] > 5 and zsel[3] - zsel[1] > 5:
+                    if (zsel[0], zsel[1], zsel[2], zsel[3]) != (el, et, er, eb):
+                        st.session_state["edge_l"] = zsel[0]
+                        st.session_state["edge_t"] = zsel[1]
+                        st.session_state["edge_r"] = zsel[2]
+                        st.session_state["edge_b"] = zsel[3]
+                        st.session_state["zoom_nonce"] = znonce + 1
+                        reset_results()
+                        st.rerun()
+
+            # ── 1픽셀 미세 조정 ──────────────────────────────
+            def _nudge(key: str, d: int):
+                st.session_state[key] = int(st.session_state[key]) + d
+
+            nb = st.columns(8)
+            for i, (lab, key, d) in enumerate([
+                    ("좌 ◀", "edge_l", -1), ("좌 ▶", "edge_l", 1),
+                    ("우 ◀", "edge_r", -1), ("우 ▶", "edge_r", 1),
+                    ("위 ▲", "edge_t", -1), ("위 ▼", "edge_t", 1),
+                    ("아래 ▲", "edge_b", -1), ("아래 ▼", "edge_b", 1)]):
+                with nb[i]:
+                    if st.button(lab, key=f"nudge_{i}", **WIDE):
+                        _nudge(key, d)
+                        reset_results()
+                        st.rerun()
+            st.caption("각 변을 1픽셀씩 움직입니다 — 좌·우는 ◀▶, 위·아래는 ▲▼")
+
+        with zc2:
             st.metric("원판 크기", f"{pw} × {phh} px")
             if manual_edit:
-                st.caption("✏️ **직접 고친 값**을 사용합니다.")
+                st.caption("✏️ **직접 맞춘 값**을 사용합니다.")
             if plate_fit is not None and not manual_edit:
                 st.caption(f"원판 가로/세로 비 **{plate_fit['ratio']:.3f}** → "
                            f"추정 촬영 각도 약 **{plate_fit['angle_deg']:.0f}°**")
             elif plate_fit is None and auto_on:
-                st.caption("원판 테두리를 찾지 못했습니다. 박스를 더 맞게 그리거나 "
-                           "위에서 직접 고쳐 주세요.")
+                st.caption("원판 테두리를 자동으로 찾지 못했습니다. "
+                           "확대 화면에서 직접 맞춰 주세요.")
             ratio_now = pw / max(1, phh)
             st.caption(f"현재 비 {ratio_now:.3f} · 지름 {roller_cm} cm 기준 → "
                        f"약 {phh / (roller_cm/100):.0f} px/m (수직축)")
+            if st.button("↺ 자동 맞춤값으로 되돌리기", **WIDE):
+                st.session_state.pop("plate_sig", None)
+                reset_results()
+                st.rerun()
 
     # YOLO 후보 제안
     if "YOLO" in method:

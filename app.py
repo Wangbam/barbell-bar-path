@@ -490,14 +490,16 @@ else:
 
         px, py, pw, phh = bbox
         prev = first_frame.copy()
+        # OpenCV 는 BGR 순서다. 주황 #eb6834 → (52,104,235), 파랑 #2a78d6 → (214,120,42)
+        ORANGE, BLUE = (52, 104, 235), (214, 120, 42)
         mcx, mcy = px + pw // 2, py + phh // 2
-        cv2.rectangle(prev, (px, py), (px + pw, py + phh), (52, 104, 235), 1)
+        cv2.rectangle(prev, (px, py), (px + pw, py + phh), BLUE, 1)
         cv2.ellipse(prev, (mcx, mcy), (max(1, pw // 2), max(1, phh // 2)),
-                    0, 0, 360, (235, 104, 52), 2)
-        cv2.drawMarker(prev, (mcx, mcy), (52, 104, 235), cv2.MARKER_CROSS, 14, 1)
+                    0, 0, 360, ORANGE, 2)
+        cv2.drawMarker(prev, (mcx, mcy), BLUE, cv2.MARKER_CROSS, 14, 1)
         # 네 가장자리 위치를 눈에 띄게 표시 (좌·우·위·아래 조정값과 대응)
         for ex, ey in ((px, mcy), (px + pw, mcy), (mcx, py), (mcx, py + phh)):
-            cv2.circle(prev, (ex, ey), 4, (235, 104, 52), -1)
+            cv2.circle(prev, (ex, ey), 4, ORANGE, -1)
             cv2.circle(prev, (ex, ey), 5, (255, 255, 255), 1)
         pc1, pc2 = st.columns([2, 1])
         with pc1:

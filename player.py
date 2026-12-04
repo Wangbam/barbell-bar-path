@@ -61,7 +61,8 @@ _CSS = """
 .bp-stage { display:flex; justify-content:center; align-items:center;
             background:var(--bg); border:1px solid var(--bd);
             border-radius:10px; overflow:hidden; }
-.bp-v { display:block; max-width:100%; height:auto; background:#000; }
+.bp-v { display:block; max-width:100%; width:auto; height:auto;
+        max-height:var(--bp-maxh, 420px); background:#000; }
 
 .bp-barwrap { margin:12px 2px 2px; }
 .bp-bar { position:relative; height:30px; cursor:pointer; touch-action:none; }
@@ -100,6 +101,28 @@ _CSS = """
 .bp-set button { padding:7px 10px; font-size:13px; text-align:left; }
 .bp-span-read { font-size:12px; color:var(--mut); font-variant-numeric:tabular-nums; }
 .bp-span-read b { color:var(--acc); }
+
+/* ── 휴대폰 ─────────────────────────────────────────── */
+@media (max-width: 680px) {
+  .bp { padding:8px; border-radius:12px; }
+  .bp { --bp-maxh:40vh !important; }
+  .bp-bar { height:40px; }
+  .bp-track, .bp-span { top:16px; }
+  .bp-played { top:19px; }
+  .bp-head { top:9px; height:24px; }
+  .bp-h { width:36px; height:40px; margin-left:-18px; }
+  .bp-h b { width:28px; height:28px; line-height:28px; font-size:12px; }
+  .bp-row { flex-direction:column; gap:8px; }
+  .bp-play { flex:0 0 auto; width:100%; min-height:54px; font-size:18px; }
+  .bp-grid { flex:0 0 auto; grid-template-columns:repeat(6,1fr); width:100%; }
+  .bp-grid button { min-height:46px; font-size:15px; }
+  .bp-mid { flex:0 0 auto; flex-direction:row; align-items:center;
+            justify-content:space-between; gap:10px; min-width:0; }
+  .bp-read { font-size:22px; }
+  .bp-set { flex:0 0 auto; width:100%; }
+  .bp-set button { min-height:46px; text-align:center; font-size:14px; }
+  .bp-span-read { text-align:center; }
+}
 """
 
 _JS = r"""
@@ -132,9 +155,10 @@ export default function ({ data, key, parentElement, setStateValue }) {
   const raw = String(d.src || '');
   const src = raw.startsWith('/') ? new URL(raw.slice(1), document.baseURI).href : raw;
   if (v.dataset.src !== src) { v.dataset.src = src; v.src = src; S.t = null; }
-  if (d.vw && d.vh && d.disp) {
-    const w = Math.round(d.disp * (+d.vw) / (+d.vh));
-    v.style.height = d.disp + 'px'; v.style.width = Math.min(w, 100000) + 'px';
+  if (d.disp) {
+    // 가로·세로 어느 쪽도 넘치지 않게 최대치만 준다. 비율은 브라우저가 지킨다.
+    // 변수로 넘겨야 휴대폰용 CSS 가 이 값을 덮어쓸 수 있다.
+    root.style.setProperty('--bp-maxh', d.disp + 'px');
   }
   v.playbackRate = S.rate || 1;
   if (sel) sel.value = String(S.rate || 1);
@@ -311,7 +335,7 @@ def mount(src: str, fps: float, n_frames: int, vid_w: int, vid_h: int,
               "vw": int(vid_w), "vh": int(vid_h), "disp": int(disp_h),
               "span": [int(span[0]), int(span[1])], "cursor": int(cursor)},
         default={"span": [int(span[0]), int(span[1])], "cursor": int(cursor)},
-        height=disp_h + 190,
+        height="content",
         on_span_change=lambda: None,
         on_cursor_change=lambda: None,
     )
